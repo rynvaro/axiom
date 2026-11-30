@@ -4,7 +4,7 @@ These rules apply to humans and coding agents throughout this repository. Englis
 
 ## Before changing anything
 
-Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. The project is currently documentation-only. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Do not scaffold Go/Rust source or create build files before the language/toolchain decision is approved and implementation is authorized. Do not change the license or publish releases without maintainer approval.
+Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. The project is currently documentation-only. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout is deliberately undecided; propose only the minimum layout needed in #3 and review public package boundaries in #4. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
 
 ## Architectural rules
 
@@ -20,7 +20,7 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 1. Work on one scoped issue. Check its dependencies and claim it before starting. Create a separate branch (or worktree), identify affected contracts and expected behavior. Never push implementation directly to main without maintainer authorization.
 2. If a public contract or architecture boundary changes, propose the design update before implementing it.
 3. Write deterministic tests with fake model/tool dependencies; no API keys or live network required for unit tests.
-4. Make the smallest coherent change. Run the relevant formatter, linter and tests once the language/toolchain is selected.
+4. Make the smallest coherent change. Run the required Go verification commands in the engineering decision once the project is initialized.
 5. Update documentation and Chinese translation for changed behavior. Mark planned versus implemented features accurately.
 6. Open a PR referencing the issue (use `Closes #N` only when the PR fully resolves it); summarize changes, tests actually run, limitations and compatibility impact. Do not self-merge without maintainer authorization, merge unrelated changes or silently expand scope.
 
@@ -32,4 +32,4 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 - Are secrets protected and side effects explicit?
 - Are docs, examples and actual behavior consistent?
 
-When requirements are ambiguous, state assumptions and seek a decision for architecture-changing choices. Do not silently choose a language, change the license, or promise a public API guarantee or production policy.
+When requirements are ambiguous, state assumptions and seek a decision for architecture-changing choices. Do not silently change the language, toolchain, license, or promise a public API guarantee or production policy.

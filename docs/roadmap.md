@@ -10,10 +10,11 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [ ] Maintainer review of the specification and unresolved decisions.
 - [x] Adopt Apache-2.0.
 - [x] Establish contributor workflow and issue/PR templates.
-- [ ] Choose Go or Rust, packaging and minimum toolchain version.
-- [x] Split implementation into small issues with tests and acceptance criteria ([v0.1 tracker #1](https://github.com/rynvaro/axiom/issues/1)).
+- [x] Choose Go, module path and minimum toolchain version ([ADR 0001](decisions/0001-go.md)).
+- [ ] Review and agree source/package layout and concrete API contracts in #3/#4.
+- [x] Split implementation into small issues with tests and acceptance criteria ([v0.0.1 tracker #1](https://github.com/rynvaro/axiom/issues/1)).
 
-## v0.1 — minimal runnable kernel
+## v0.0.1 — minimal runnable kernel
 
 - [ ] Domain types and in-memory store with session isolation.
 - [ ] State machine, lifecycle and finite execution limits.

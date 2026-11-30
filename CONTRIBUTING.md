@@ -6,7 +6,7 @@ Axiom is an independent execution kernel. We welcome small, reviewed contributio
 
 ## Before you start
 
-Read [architecture](docs/architecture.md), [execution specification](docs/spec.md), [roadmap](docs/roadmap.md) and [AGENTS.md](AGENTS.md). The specification describes proposed behavior, not a shipped API. Check the existing issues and dependencies. At the design stage, implementation must wait for the language/toolchain decision and maintainer approval.
+Read [architecture](docs/architecture.md), [execution specification](docs/spec.md), [roadmap](docs/roadmap.md) and [AGENTS.md](AGENTS.md). The specification describes proposed behavior, not a shipped API. Check the existing issues and dependencies. Follow the [accepted Go engineering decision](docs/decisions/0001-go.md). Implementation must be authorized by the maintainer and respect issue dependencies.
 
 For a bug or small change, open or claim an issue with reproducible behavior and a bounded scope. For a new public contract or architectural change, open a design discussion first, propose alternatives and obtain maintainer agreement before implementation. Keep business-specific features and concrete integrations outside the kernel.
 

@@ -10,10 +10,11 @@
 - [ ] 维护者审查规范和待定问题。
 - [x] 采用 Apache-2.0 许可证。
 - [x] 建立贡献流程与 Issue/PR 模板。
-- [ ] 确定 Go/Rust、打包方式与最低工具链版本。
-- [x] 拆分小型 Issue，明确测试与验收（[v0.1 跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1)）。
+- [x] 确定 Go、Module 路径与最低工具链版本（[ADR 0001](decisions/0001-go.md)）。
+- [ ] 在 #3/#4 审议源码/包布局和具体 API 契约。
+- [x] 拆分小型 Issue，明确测试与验收（[v0.0.1 跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1)）。
 
-## v0.1：最小可运行内核
+## v0.0.1：最小可运行内核
 
 - [ ] 领域数据类型和支持 Session 隔离的内存存储。
 - [ ] 状态机、生命周期与有限执行限制。

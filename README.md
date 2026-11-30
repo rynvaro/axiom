@@ -31,7 +31,7 @@ Inspired by the separation of mechanism and policy in operating-system kernels, 
 
 Arrows indicate runtime interaction, not package import direction. Adapters implement contracts owned by the kernel; the application composes them.
 
-## Initial scope (v0.1, planned)
+## Initial scope (v0.0.1, planned)
 
 | Capability | Initial scope |
 | --- | --- |
@@ -60,7 +60,7 @@ English is the canonical design language. Chinese documents are maintained along
 
 ## Development
 
-The repository currently contains design documents only. The implementation language (Go or Rust), packaging and toolchain are not yet finalized. Do not interpret the proposed interfaces as a released API.
+The repository currently contains design documents only. The kernel will be implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/axiom`. See [the accepted engineering decision](docs/decisions/0001-go.md). Source and package layout remain undecided. Do not interpret the proposed interfaces as a released API.
 
 See the roadmap for implementation order.
 

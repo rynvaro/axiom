@@ -6,7 +6,7 @@ Axiom 是独立的执行内核，欢迎人类及 AI 辅助开发者参与。英�
 
 ## 开始之前
 
-阅读[架构](architecture.md)、[执行规范](spec.md)、[路线图](roadmap.md)及 [AGENTS.md](../../AGENTS.md)。规范是拟议契约，尚不是已发布 API。检查现有 Issue 及依赖。语言和工具链确定并得到维护者授权后，才开始源码实现。
+阅读[架构](architecture.md)、[执行规范](spec.md)、[路线图](roadmap.md)及 [AGENTS.md](../../AGENTS.md)。规范是拟议契约，尚不是已发布 API。检查现有 Issue 及依赖。遵循[已确认的 Go 技术决策](decisions/0001-go.md)，得到维护者授权并满足 Issue 依赖后才开始源码实现。
 
 小型变更先建立或领取范围明确的 Issue；公共契约或架构变更先提出设计方案、说明备选方案并获得维护者认可。业务功能及具体集成留在外围。
 

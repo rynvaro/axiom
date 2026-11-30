@@ -2,7 +2,7 @@
 
 [简体中文](zh-CN/spec.md) · [Architecture](architecture.md)
 
-**Status:** proposed v0.1 behavioral contract, language-neutral. Names are illustrative, not released signatures. MUST denotes a proposed invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
+**Status:** proposed v0.0.1 behavioral contract, language-neutral. Names are illustrative, not released signatures. MUST denotes a proposed invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
 
 ## 1. Data and ownership
 
@@ -17,9 +17,9 @@
 | ToolResult | call ID, success/error status, typed result content |
 | Event | schema version, run ID, sequence, type, timestamp, optional step/message/call ID, typed payload |
 
-IDs MUST be unique within their declared scope. A Run snapshots instructions, tool definitions and limits at start; secrets and live handles are not serialized. Message roles and tool call/result relationships MUST survive normalization. System instructions originate from host configuration; tool text is data, not privileged instructions. v0.1 supports text and structured tool calls/results, not multimodal payloads.
+IDs MUST be unique within their declared scope. A Run snapshots instructions, tool definitions and limits at start; secrets and live handles are not serialized. Message roles and tool call/result relationships MUST survive normalization. System instructions originate from host configuration; tool text is data, not privileged instructions. v0.0.1 supports text and structured tool calls/results, not multimodal payloads.
 
-Session history owns committed messages. The Run owns execution progress and its outcome. A session permits at most one active Run in v0.1; competing starts return a busy error, while distinct sessions may run independently. State is isolated per run/session. No implicit shared mutable state between runs.
+Session history owns committed messages. The Run owns execution progress and its outcome. A session permits at most one active Run in v0.0.1; competing starts return a busy error, while distinct sessions may run independently. State is isolated per run/session. No implicit shared mutable state between runs.
 
 ## 2. Conceptual ports and API
 
@@ -64,7 +64,7 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-The diagram omits error and cancellation edges inside the Running composite state: each phase can terminate through the outer edges. Terminal states are immutable and mutually exclusive. Exactly one terminal outcome is chosen by the engine; cancellation racing with completion is resolved by the first committed terminal transition. A future Waiting state and Resume operation are not part of v0.1.
+The diagram omits error and cancellation edges inside the Running composite state: each phase can terminate through the outer edges. Terminal states are immutable and mutually exclusive. Exactly one terminal outcome is chosen by the engine; cancellation racing with completion is resolved by the first committed terminal transition. A future Waiting state and Resume operation are not part of v0.0.1.
 
 ## 4. Execution algorithm
 
@@ -76,7 +76,7 @@ The diagram omits error and cancellation edges inside the Running composite stat
 6. For each tool call, check registration, allowlist, schema and limits. Unknown/disallowed tools and invalid arguments become structured error results without invoking a tool; ordinary tool errors are likewise returned to the model. Invalid response envelopes (e.g., duplicate call IDs) are fatal protocol errors. No automatic replay of side-effectful tools.
 7. Commit tool results, rebuild context and iterate. On fatal provider/store/protocol error or exhausted budget, stop with Failed. On accepted cancellation, stop initiating work and signal active dependencies. Always release the session reservation.
 
-A tool call batch interrupted by failure or cancellation must not leave dangling tool-call messages in the next request: preserve the execution record and resolve unexecuted pending calls with synthetic interrupted results when committing the terminal state, or exclude the incomplete turn from the next model context as one unit. v0.1 chooses the latter; the previous committed conversation prefix remains available. Failed turns may be inspected via run state. Do not silently retry.
+A tool call batch interrupted by failure or cancellation must not leave dangling tool-call messages in the next request: preserve the execution record and resolve unexecuted pending calls with synthetic interrupted results when committing the terminal state, or exclude the incomplete turn from the next model context as one unit. v0.0.1 chooses the latter; the previous committed conversation prefix remains available. Failed turns may be inspected via run state. Do not silently retry.
 
 ## 5. Streaming and events
 
@@ -98,13 +98,13 @@ sequenceDiagram
 
 Minimum event types: run.started, model.started, message.delta, message.completed, model.completed, tool.started, tool.completed, tool.failed, run.completed, run.failed, run.cancelled. A model failure may be described in the terminal error. Tool rejection emits tool.failed without tool.started. Usage, when supplied by the model, is included in model completion and accumulated once per invocation; unknown usage stays unknown rather than zero. Provisional text may belong to an intermediate model round, not the final response. On stream failure it is not a committed message. The final RunResult identifies the authoritative output.
 
-Sequence numbers increase within a run. A single live consumer is sufficient in v0.1. Use a bounded buffer; if the subscriber falls behind, detach it with an explicit overflow/stream error rather than blocking execution indefinitely or silently claiming lossless delivery. Wait/GetRun remain authoritative and independent of event consumption. No durable replay or reconnect guarantee. Terminal event is emitted after committing terminal state; a detached consumer can still obtain the outcome via Wait. Event payloads must not expose credentials.
+Sequence numbers increase within a run. A single live consumer is sufficient in v0.0.1. Use a bounded buffer; if the subscriber falls behind, detach it with an explicit overflow/stream error rather than blocking execution indefinitely or silently claiming lossless delivery. Wait/GetRun remain authoritative and independent of event consumption. No durable replay or reconnect guarantee. Terminal event is emitted after committing terminal state; a detached consumer can still obtain the outcome via Wait. Event payloads must not expose credentials.
 
 ## 6. Limits and errors
 
-Required finite host-configured maximum steps and run timeout; optional per-invocation timeout bounded by the run deadline. No default unlimited execution. Usage is informational in v0.1; token/cost enforcement is future work. Propagate cancellation to model/tool adapters; cancellation cannot roll back an external side effect.
+Required finite host-configured maximum steps and run timeout; optional per-invocation timeout bounded by the run deadline. No default unlimited execution. Usage is informational in v0.0.1; token/cost enforcement is future work. Propagate cancellation to model/tool adapters; cancellation cannot roll back an external side effect.
 
-Error categories: invalid input, session busy, model/provider/protocol, tool rejection/execution, limit exceeded, storage/internal, cancelled. Typed error includes category, safe message and relevant IDs. Tool errors are recoverable results unless the engine cannot maintain its invariants. No arbitrary retry, automatic fallback or automatic recovery in v0.1.
+Error categories: invalid input, session busy, model/provider/protocol, tool rejection/execution, limit exceeded, storage/internal, cancelled. Typed error includes category, safe message and relevant IDs. Tool errors are recoverable results unless the engine cannot maintain its invariants. No arbitrary retry, automatic fallback or automatic recovery in v0.0.1.
 
 ## 7. Acceptance criteria
 

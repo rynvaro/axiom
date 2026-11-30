@@ -6,7 +6,7 @@
 
 ## 1. Purpose and boundary
 
-Axiom is a standalone execution library, not a framework skeleton or an application. Its minimum unit of work is a bounded Run. It provides a working execution mechanism with injected dependencies, even when no network, database or UI exists. The repository has its own releases; applications pin versions and upgrade deliberately. Go versus Rust remains an open decision. A non-native consumer may use an external service or binding; neither is part of the kernel.
+Axiom is a standalone execution library, not a framework skeleton or an application. Its minimum unit of work is a bounded Run. It provides a working execution mechanism with injected dependencies, even when no network, database or UI exists. The repository has its own releases; applications pin versions and upgrade deliberately. Go is the accepted implementation language; see [engineering decision](decisions/0001-go.md). A non-native consumer may use an external service or binding; neither is part of the kernel.
 
 Axiom borrows the mechanism/policy separation from OS kernels, not Linux's privilege model or dynamic module loader.
 
@@ -62,7 +62,7 @@ sequenceDiagram
     Kernel-->>App: Terminal event / result
 ```
 
-The engine owns the loop and validates transitions. A for-loop may drive it; the state machine is the source of truth. v0.1 uses serial tool execution and in-process state. Durable checkpointing is future work, not an implied property of a state machine.
+The engine owns the loop and validates transitions. A for-loop may drive it; the state machine is the source of truth. v0.0.1 uses serial tool execution and in-process state. Durable checkpointing is future work, not an implied property of a state machine.
 
 ## 5. Four extension boundaries
 
@@ -71,7 +71,7 @@ The engine owns the loop and validates transitions. A for-loop may drive it; the
 | Public API | Start, observe and cancel runs | Required |
 | Interface / port | Supply model, tools, storage | Required |
 | Event | Observe execution without changing decisions | Required |
-| Hook / policy | Inspect or influence an execution boundary | Future unless a concrete v0.1 need exists |
+| Hook / policy | Inspect or influence an execution boundary | Future unless a concrete v0.0.1 need exists |
 
 Events are transport-independent. A server can translate them into SSE; a CLI can render them; an observer can aggregate usage. Event consumers cannot mutate the execution through the event channel. Define explicit control APIs when mutation is needed.
 
@@ -79,7 +79,7 @@ Events are transport-independent. A server can translate them into SSE; a CLI ca
 
 ### External composition boundary
 
-The kernel is unaware of coordination between agents. Consumers can compose independent Runs in separate Sessions using the existing Start / Wait / GetRun / Cancel contracts and per-run ordered events. The consumer transforms a completed Run's result into the next Run's input. Current contracts provide text input, final results and correlation identifiers, without requiring message routing, shared artifact storage, task dependencies or global budgets in the kernel. A Session still permits only one active Run; the host and adapters must ensure concurrency safety of shared adapters and external resources. If a concrete use case needs structured input/output, artifact references, suspension/resumption or cross-run correlation, evaluate existing interfaces first and add only the necessary generic mechanisms. These are not new v0.1 commitments.
+The kernel is unaware of coordination between agents. Consumers can compose independent Runs in separate Sessions using the existing Start / Wait / GetRun / Cancel contracts and per-run ordered events. The consumer transforms a completed Run's result into the next Run's input. Current contracts provide text input, final results and correlation identifiers, without requiring message routing, shared artifact storage, task dependencies or global budgets in the kernel. A Session still permits only one active Run; the host and adapters must ensure concurrency safety of shared adapters and external resources. If a concrete use case needs structured input/output, artifact references, suspension/resumption or cross-run correlation, evaluate existing interfaces first and add only the necessary generic mechanisms. These are not new v0.0.1 commitments.
 
 ## 6. Reliability and trust boundaries
 
