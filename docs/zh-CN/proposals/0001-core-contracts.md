@@ -392,8 +392,8 @@ type RunError struct {
 
 - 增加了 `RunError.Error()`：提案的形状中未列出，但 Go 错误值需要它来实现 error 接口。格式为 `code: message`，无消息时只输出 code，对 nil 接收者不 panic。
 - 在 `RunLimits`、`AgentDefinition`、`RunRequest`、`RunConfig`、`ToolDefinition`、`Step`、`Message`、`ToolResult` 上增加了 `Validate` 方法。它们编码本提案所述的契约前置条件与角色不变量（例如助手消息“文本或工具调用二选一”规则、工具步骤父 ID 规则），失败时返回 code 为 `invalid_input` 的 `*RunError`。
-- 增加了 `UsageSummary.Add`。它编码第 4 节的累计规则：每次模型调用恰好调一次（无可用 Usage 的调用传 nil），每个上报值恰好计一次，溢出时失败而非回绕，非法或溢出的值报 `protocol_error` 且该事件不应用任何累计。
-- 增加了未导出的 `clone` 拷贝方法（快照、消息、步骤、配置、工具定义）。它们实现第 2 节的拷贝/所有权规则。之所以未导出，是因为拷贝属于内核内部机制，公开快照是只读视图；只有本包内的存储与引擎需要生成副本。
+- 增加了 `UsageSummary.Add`。它编码第 4 节的累计规则：每次模型调用恰好调一次（无可用 Usage 的调用传 nil），每个上报值恰好计一次，溢出时失败而非回绕，非法或溢出的值报 `protocol_error` 且所有 token tally 保持不变。ModelInvocations 在每次调用时都会递增，包括上报非法 Usage 的调用，因此被丢弃的非法上报绝不会让已知小计看起来像精确总数。计数器做了防溢出保护。
+- 增加了未导出的 `clone` 拷贝方法（快照、消息、步骤、配置、工具定义）。它们实现第 2 节的拷贝/所有权规则。之所以未导出，是因为拷贝属于内核内部机制，公开快照是只读视图；只有本包内的存储与引擎需要生成副本。Store 的 GoDoc 对外部实现者也写明了同样的拷贝契约，因为这些辅助方法对他们不可用。
 - 在枚举类型上增加了 `Valid()`，在 `RunStatus` 上增加了 `IsTerminal()`，在 `FinishReason` 上增加了 `IsSuccessful()`。它们编码第 4 节与第 8 节的状态机与完成规则，使适配器与引擎无需重复写 switch 语句。
 - 领域类型未加 JSON 标签。序列化形态为 Go 默认 JSON 编码；已测试往返序列化，但稳定的 wire 格式是后续决策，不属于 #4。
 - #4 未定义 `Kernel` 类型或 `Start`/`GetRun`。按第 9 节，引擎属于 Issue #9；#4 只定义引擎据以实现的契约类型与接口。

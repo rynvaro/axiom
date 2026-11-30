@@ -8,7 +8,7 @@
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-> **Status:** Core contracts defined in issue #4; the engine, store, model stream, and tool registry are still to come. No runnable kernel, installable library, or stable API yet.
+> **Status:** Importable Go module with the core contracts defined in issue #4; no runnable kernel or stable API yet.
 
 ## What is Axiom?
 

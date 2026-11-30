@@ -103,9 +103,11 @@ func (c RunConfig) Validate() error {
 // Validate deliberately does not enforce the keyword allowlist or
 // duplicate-key rejection: the allowlist is enforced by the registry in
 // issue #7, and duplicate-key rejection needs the strict JSON parser #7
-// chooses, because encoding/json accepts duplicate keys. Callers must
-// not treat a successful Validate as proof that a schema satisfies the
-// full Draft 2020-12 subset.
+// chooses, because encoding/json accepts duplicate keys. Registry schema
+// validation is mandatory for every resolved allowed definition,
+// including definitions from a host-supplied registry. Callers must not
+// treat a successful Validate as proof that a schema satisfies the full
+// Draft 2020-12 subset.
 func (t ToolDefinition) Validate() error {
 	if t.Name == "" {
 		return invalidInputError("tool definition: Name must not be empty")
@@ -176,14 +178,21 @@ func (s Step) Validate() error {
 //     An assistant message with neither text nor tool calls is invalid:
 //     a stop response with neither is a protocol error, not an empty
 //     message. Whitespace-only Text counts as text and is never
-//     trimmed.
+//     trimmed. ToolCall IDs must be unique within a single assistant
+//     message; the same ID may appear again in a different model step.
 //   - tool messages carry exactly one ToolResult: Text must be empty,
 //     ToolCalls must be empty, and ModelStepID must equal
 //     ToolResult.ModelStepID.
 //
-// Validate does not check that a message's IDs exist in any store, or
-// that a ToolCall's Arguments are valid JSON; argument validation happens
-// before execution in issue #7.
+// Validate returns invalid_input errors. That code is for host input and
+// configuration; when the engine rejects a normalized model response, it
+// maps the failure to protocol_error rather than forwarding
+// invalid_input.
+//
+// Validate does not check that a message's IDs exist in any store, that
+// a ToolCall ID matches a call in another message, or that a ToolCall's
+// Arguments are valid JSON; cross-message correlation and argument
+// validation happen before execution in issues #7 and #9.
 func (m Message) Validate() error {
 	if m.ID == "" {
 		return invalidInputError("message: ID must not be empty")
@@ -215,10 +224,15 @@ func (m Message) Validate() error {
 		if m.Text == "" && len(m.ToolCalls) == 0 {
 			return invalidInputError("message: assistant message must have text or tool calls")
 		}
+		seen := make(map[string]struct{}, len(m.ToolCalls))
 		for _, call := range m.ToolCalls {
 			if call.ID == "" || call.Name == "" {
 				return invalidInputError("message: tool call must have an ID and a name")
 			}
+			if _, duplicate := seen[call.ID]; duplicate {
+				return invalidInputError("message: duplicate tool call ID in one assistant message")
+			}
+			seen[call.ID] = struct{}{}
 		}
 	case MessageRoleTool:
 		if m.Text != "" {
@@ -241,9 +255,12 @@ func (m Message) Validate() error {
 }
 
 // Validate checks the structural invariants of a ToolResult: nonempty
-// ModelStepID and CallID, and, on an error result, empty Text. The error
-// information of a failed invocation lives in Failure; Text must not
-// duplicate it. A successful result may carry empty Text.
+// ModelStepID and CallID, a defined Failure code when Failure is set,
+// and, on an error result, empty Text. The error information of a failed
+// invocation lives in Failure; Text must not duplicate it. A successful
+// result may carry empty Text. Validate returns invalid_input errors;
+// when the engine rejects a normalized model response, it maps the
+// failure to protocol_error rather than forwarding invalid_input.
 func (r ToolResult) Validate() error {
 	if r.ModelStepID == "" {
 		return invalidInputError("tool result: ModelStepID must not be empty")
@@ -251,8 +268,13 @@ func (r ToolResult) Validate() error {
 	if r.CallID == "" {
 		return invalidInputError("tool result: CallID must not be empty")
 	}
-	if r.Failure != nil && r.Text != "" {
-		return invalidInputError("tool result: Text must be empty on an error result")
+	if r.Failure != nil {
+		if !r.Failure.Code.Valid() {
+			return invalidInputError("tool result: Failure Code must be a defined error code")
+		}
+		if r.Text != "" {
+			return invalidInputError("tool result: Text must be empty on an error result")
+		}
 	}
 	return nil
 }
@@ -261,21 +283,31 @@ func (r ToolResult) Validate() error {
 // exactly once per model attempt: pass the Usage reported by the
 // completed event, or nil when the attempt produced no usable usage, for
 // example on a failed attempt. ModelInvocations increments on every call,
-// including calls with nil Usage; each reported value is added exactly
-// once and increments its ReportedInvocations.
+// including calls that report invalid usage: an attempt happened, and the
+// count must reflect it. Each reported value is added exactly once and
+// increments its ReportedInvocations.
 //
 // A negative, otherwise invalid, or overflowing reported value is a
 // protocol error: Add returns a RunError with Code ErrorProtocol and
-// applies nothing, so no invalid or partially applied usage is ever
-// accumulated from that event. Previously recorded valid totals are
-// preserved. Total is accumulated independently; it is never derived from
-// Input and Output.
+// leaves all token tallies unchanged, so no invalid or partially applied
+// usage is ever accumulated from that event. The attempt itself is still
+// counted, so ReportedInvocations can never equal ModelInvocations
+// while an invalid report was discarded. Previously recorded valid
+// totals are preserved. Total is accumulated independently; it is never
+// derived from Input and Output.
+//
+// Counters are guarded against overflow: a counter that would overflow
+// is a protocol error rather than a wrap. The guard cannot trigger in
+// practice, but the contract is explicit: counts never wrap.
 func (s *UsageSummary) Add(u *Usage) error {
+	if s.ModelInvocations == math.MaxInt {
+		return &RunError{Code: ErrorProtocol, Message: "model invocation count overflow"}
+	}
+	s.ModelInvocations++
 	if u == nil {
-		s.ModelInvocations++
 		return nil
 	}
-	// Validate every reported value before mutating anything.
+	// Validate every reported value before mutating any tally.
 	if err := checkUsageValue(u.InputTokens); err != nil {
 		return err
 	}
@@ -294,7 +326,22 @@ func (s *UsageSummary) Add(u *Usage) error {
 	if err := checkUsageOverflow(s.Total, u.TotalTokens); err != nil {
 		return err
 	}
-	s.ModelInvocations++
+	// Only a reported dimension can overflow its report counter.
+	if u.InputTokens != nil {
+		if err := checkReportCountOverflow(s.Input); err != nil {
+			return err
+		}
+	}
+	if u.OutputTokens != nil {
+		if err := checkReportCountOverflow(s.Output); err != nil {
+			return err
+		}
+	}
+	if u.TotalTokens != nil {
+		if err := checkReportCountOverflow(s.Total); err != nil {
+			return err
+		}
+	}
 	addUsageValue(&s.Input, u.InputTokens)
 	addUsageValue(&s.Output, u.OutputTokens)
 	addUsageValue(&s.Total, u.TotalTokens)
@@ -314,6 +361,15 @@ func checkUsageValue(v *int64) error {
 func checkUsageOverflow(tally TokenTally, v *int64) error {
 	if v != nil && *v > math.MaxInt64-tally.KnownSum {
 		return &RunError{Code: ErrorProtocol, Message: "usage token count overflow"}
+	}
+	return nil
+}
+
+// checkReportCountOverflow rejects a report that would overflow the
+// tally's report counter.
+func checkReportCountOverflow(tally TokenTally) error {
+	if tally.ReportedInvocations == math.MaxInt {
+		return &RunError{Code: ErrorProtocol, Message: "usage report count overflow"}
 	}
 	return nil
 }

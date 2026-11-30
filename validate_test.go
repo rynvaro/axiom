@@ -180,6 +180,9 @@ func TestMessageValidate(t *testing.T) {
 		{ID: "m2", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", Text: "hello"},
 		{ID: "m3", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", ToolCalls: []axiom.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
 		{ID: "m4", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", Text: "   "},
+		// The same call ID in a different model step is fine: uniqueness
+		// is required only within one assistant message.
+		{ID: "m7", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-2", ToolCalls: []axiom.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
 		{
 			ID: "m5", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "step-1",
 			ToolResult: &axiom.ToolResult{ModelStepID: "step-1", CallID: "call-1", Text: "2"},
@@ -210,10 +213,12 @@ func TestMessageValidate(t *testing.T) {
 		{"assistant without model step", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, Text: "hi"}},
 		{"assistant empty response", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s"}},
 		{"assistant empty call", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []axiom.ToolCall{{Name: "t"}}}},
+		{"assistant duplicate call ID", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []axiom.ToolCall{{ID: "c", Name: "t1"}, {ID: "c", Name: "t2"}}}},
 		{"tool with text", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", Text: "2", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c"}}},
 		{"tool without result", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s"}},
 		{"tool step mismatch", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s1", ToolResult: &axiom.ToolResult{ModelStepID: "s2", CallID: "c"}}},
 		{"tool error with text", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed"}}}},
+		{"tool unknown failure code", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Failure: &axiom.RunError{Code: "bogus", Message: "failed"}}}},
 	}
 	for _, c := range invalid {
 		if err := c.msg.Validate(); err == nil {
@@ -291,7 +296,8 @@ func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
 		t.Fatalf("setup Add should not fail: %v", err)
 	}
 	before := summary
-	// A negative value is a protocol error and must apply nothing.
+	// A negative value is a protocol error: the attempt is counted, but
+	// all token tallies are left unchanged.
 	err := summary.Add(&axiom.Usage{InputTokens: int64ptr(-1), OutputTokens: int64ptr(7)})
 	if err == nil {
 		t.Fatal("Add with a negative value should fail")
@@ -300,10 +306,13 @@ func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
 	if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
 		t.Errorf("negative usage should be a protocol_error RunError, got %v", err)
 	}
-	if summary != before {
-		t.Errorf("a failed Add must apply nothing:\n got %+v\nwant %+v", summary, before)
+	if summary.ModelInvocations != before.ModelInvocations+1 {
+		t.Errorf("a failed Add must still count the attempt: ModelInvocations = %d, want %d", summary.ModelInvocations, before.ModelInvocations+1)
 	}
-	// An overflowing value is a protocol error and must apply nothing.
+	if summary.Input != before.Input || summary.Output != before.Output || summary.Total != before.Total {
+		t.Errorf("a failed Add must leave all tallies unchanged:\n got %+v\nwant %+v", summary, before)
+	}
+	// An overflowing value is a protocol error with the same semantics.
 	summary = axiom.UsageSummary{Input: axiom.TokenTally{KnownSum: math.MaxInt64 - 1, ReportedInvocations: 1}}
 	before = summary
 	err = summary.Add(&axiom.Usage{InputTokens: int64ptr(2)})
@@ -313,7 +322,63 @@ func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
 	if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
 		t.Errorf("overflowing usage should be a protocol_error RunError, got %v", err)
 	}
-	if summary != before {
-		t.Errorf("an overflowing Add must apply nothing:\n got %+v\nwant %+v", summary, before)
+	if summary.ModelInvocations != before.ModelInvocations+1 {
+		t.Errorf("an overflowing Add must still count the attempt: ModelInvocations = %d, want %d", summary.ModelInvocations, before.ModelInvocations+1)
+	}
+	if summary.Input != before.Input || summary.Output != before.Output || summary.Total != before.Total {
+		t.Errorf("an overflowing Add must leave all tallies unchanged:\n got %+v\nwant %+v", summary, before)
+	}
+}
+
+// TestUsageSummaryAddCountsAttemptOnInvalidReport is the regression test
+// for the review finding that an invalid report used to leave
+// ModelInvocations unchanged: after one valid report and one invalid
+// report, ReportedInvocations must stay below ModelInvocations, so the
+// known subtotal is never mistaken for an exact total.
+func TestUsageSummaryAddCountsAttemptOnInvalidReport(t *testing.T) {
+	var summary axiom.UsageSummary
+	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(5)}); err != nil {
+		t.Fatalf("setup Add should not fail: %v", err)
+	}
+	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(-1)}); err == nil {
+		t.Fatal("Add with a negative value should fail")
+	}
+	if summary.ModelInvocations != 2 {
+		t.Errorf("ModelInvocations = %d, want 2 (one valid, one invalid attempt)", summary.ModelInvocations)
+	}
+	if summary.Input.KnownSum != 5 || summary.Input.ReportedInvocations != 1 {
+		t.Errorf("input tally = %+v, want KnownSum 5 and 1 report", summary.Input)
+	}
+	if summary.Input.ReportedInvocations == summary.ModelInvocations {
+		t.Error("ReportedInvocations must not equal ModelInvocations while an invalid report was discarded")
+	}
+}
+
+func TestUsageSummaryAddCounterOverflow(t *testing.T) {
+	// An invocation counter at its maximum cannot count another
+	// attempt; the overflow is a protocol error and nothing changes.
+	summary := axiom.UsageSummary{ModelInvocations: math.MaxInt}
+	if err := summary.Add(nil); err == nil {
+		t.Fatal("Add at the invocation counter maximum should fail")
+	} else {
+		var runErr *axiom.RunError
+		if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
+			t.Errorf("counter overflow should be a protocol_error RunError, got %v", err)
+		}
+	}
+	if summary.ModelInvocations != math.MaxInt {
+		t.Errorf("ModelInvocations = %d, want %d (unchanged)", summary.ModelInvocations, math.MaxInt)
+	}
+	// A report counter at its maximum rejects the report, but the
+	// attempt itself is still counted and other tallies are untouched.
+	summary = axiom.UsageSummary{Input: axiom.TokenTally{KnownSum: 5, ReportedInvocations: math.MaxInt}}
+	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(1)}); err == nil {
+		t.Fatal("Add with a report counter at its maximum should fail")
+	}
+	if summary.ModelInvocations != 1 {
+		t.Errorf("ModelInvocations = %d, want 1", summary.ModelInvocations)
+	}
+	if summary.Input.KnownSum != 5 || summary.Input.ReportedInvocations != math.MaxInt {
+		t.Errorf("input tally = %+v, want KnownSum 5 and %d reports (unchanged)", summary.Input, math.MaxInt)
 	}
 }

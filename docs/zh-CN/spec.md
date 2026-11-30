@@ -37,14 +37,16 @@ RunHandle.Cancel() -> acknowledgement
 Kernel.GetRun(runID) -> state snapshot
 Model.Stream(context, ModelRequest) -> ModelEvent stream
 ToolRegistry.Resolve(name) -> ToolDefinition + ToolExecutor
-ToolExecutor.Execute(context, validatedCall) -> ToolResult
+ToolExecutor.Execute(context, validatedCall) -> 输出文本或错误；引擎据此构造 ToolResult
 Store.BeginRun(context, initialRun) -> Session and Run snapshots
 Store.CommitRun(context, RunCommit) -> Run snapshot
 Store.LoadSession(id), Store.LoadRun(id)
 Store.AbortRun(context, sessionID, runID)
 ```
 
-非流式 Provider 可把完整响应转换为单个最终事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
+非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
+
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
 
 ## 3. 状态与阶段
 
@@ -74,17 +76,19 @@ stateDiagram-v2
 
 Running 各阶段均可通过外层边进入失败/取消。终态互斥且不可改变；取消与完成竞态以最先提交的终态为准。Waiting/Resume 暂缓。
 
-引擎在发出 run.started 或调用任何外部依赖之前，先把 Created 提交为 Running；启动前被取消的 Run 直接把 Created 提交为 Cancelled。如果终态提交本身失败，Run 保持上一次成功提交的状态，并报告存储错误；引擎不得声称一个未提交的终态。
+引擎在发出 run.started 或调用任何外部依赖之前，先把 Created 提交为 Running；启动前被取消的 Run 直接把 Created 提交为 Cancelled。如果终态提交本身失败，handle 仍然以 Failed 与存储错误返回，且没有权威的最终输出；GetRun 可返回上一次成功存储的非终态快照。引擎随后用新的有界清理上下文（不是已取消的 Run 上下文）尝试 AbortRun。清理失败时报告错误，Session 保持不可用，直到宿主介入，而不是冒两个写入者并存的风险。这是对常规终态提交与终态事件不变量、以及下文无条件释放措辞的明确例外。只有这条存储失败例外路径会发出带未持久化状态的 run.failed 事件。
+
+取消是合作式的：取消会传给活跃的模型流与工具执行器，引擎等活跃调用返回后才释放 Session 独占权。忽略上下文的适配器可能延迟终止并保留独占权。取消不提供抢占、精确一次执行或回滚。
 
 ## 4. 执行算法
 
 1. 校验配置，独占 Session，快照限制，记录输入与初始 Run。
-2. 由指令、有序消息、允许的工具 Schema 构造模型请求。合成的系统消息只为本次请求由冻结的 Run 配置生成；已发布的失败通知随请求传给模型，至少包含此前 Run 的 ID、终态、安全的错误码与错误信息、时间锚点和未完成批次警告。
+2. 由指令、有序消息、允许的工具 Schema 构造模型请求。合成的系统消息只为本次请求由冻结的 Run 配置生成；已发布的失败通知按发布顺序传给模型，作为明确标注的内核来源、非特权运行时数据，至少包含此前 Run 的 ID、终态、安全的错误码与错误信息、时间锚点和未完成批次警告。
 3. 每次模型/工具调用（含失败和无效尝试）计一步；调用前检查截止时间、取消、剩余步数。默认不重试。
 4. 按调用 ID 累积文本及工具参数片段；不执行不完整参数。适配器将厂商索引映射为稳定 ID。适配器把厂商的完成原因归一化为 stop、tool_calls、length 或 content_filter 之一；无法识别的原因属于协议错误，绝不能当作成功停止。
-5. 完整响应有效后提交助手消息。无工具调用则提交最终 Completed；否则按声明顺序处理，每个调用生成一个关联结果，再调用模型。无文本也无工具调用的 stop 响应属于协议错误，不是空的最终消息。length 或 content_filter 属于未成功完成：Run 以模型错误失败，有效 Usage 只计一次，模型步骤失败，不提交残缺消息，不执行工具，不发出 model.completed 或 message.completed 事件。未成功完成时非法的 Usage 属于协议错误；此前已记录的有效累计保持不变，Run 取消与截止时间的既有优先级不变。
-6. 校验工具注册、允许列表、Schema 和限制。未知/禁用工具、错误参数不执行，作为结构化错误结果返回；普通工具失败也可交给模型。重复调用 ID 等非法响应结构属于致命协议错误。工具 Schema 使用 JSON Schema Draft 2020-12 子集：只支持 type（单个字符串）、properties、required、additionalProperties（布尔或 Schema；缺省表示允许）、items、enum、description；拒绝 $ref、组合、条件、format 关键字、布尔 Schema（additionalProperties 除外）、远程引用、非法 JSON、尾随内容和重复对象键。不得自动重放有副作用的工具。
-7. 提交工具结果，重新构造上下文。致命模型/存储/协议错误或限制耗尽进入 Failed；接受取消后不启动新工作，通知活跃依赖。始终释放 Session 独占权。
+5. 完整响应有效后提交助手消息。无工具调用则提交最终 Completed；否则按声明顺序处理，每个调用生成一个关联结果，再调用模型。无文本也无工具调用的 stop 响应属于协议错误，不是空的最终消息。引擎拒绝标准化的模型响应时（例如重复调用 ID 或空助手响应），失败属于协议错误；invalid_input 只保留给宿主输入与配置，不用于转发模型响应。length 或 content_filter 属于未成功完成：Run 以模型错误失败，有效 Usage 只计一次，模型步骤失败，不提交残缺消息，不执行工具，不发出 model.completed 或 message.completed 事件。未成功完成时非法的 Usage 属于协议错误；此前已记录的有效累计保持不变，Run 取消与截止时间的既有优先级不变。
+6. 校验工具注册、允许列表、Schema 和限制。Schema 校验对每个已解析的允许定义都是强制的，包括宿主提供注册表中的定义。未知/禁用工具、错误参数不执行，作为结构化错误结果返回；普通工具失败也可交给模型。重复调用 ID 等非法响应结构属于致命协议错误。工具 Schema 使用 JSON Schema Draft 2020-12 子集：只支持 type（单个字符串）、properties、required、additionalProperties（布尔或 Schema；缺省表示允许）、items、enum、description；拒绝 $ref、组合、条件、format 关键字、布尔 Schema（additionalProperties 除外）、远程引用、非法 JSON、尾随内容和重复对象键。不得自动重放有副作用的工具。
+7. 提交工具结果，重新构造上下文。致命模型/存储/协议错误或限制耗尽进入 Failed；接受取消后不启动新工作，通知活跃依赖。始终释放 Session 独占权，但终态清理失败时除外，此时 Session 保持不可用，直到宿主介入（见第 3 节）。
 
 工具执行器错误的映射顺序如下：(1) Run 上下文已结束时，Run 超时或取消结果优先，不论执行器返回什么错误；(2) 内核不变量失败，或受信任执行器返回的工具不变量哨兵，属于致命内部错误；(3) 只有单次调用上下文超时，属于工具错误（超时）；(4) 其他任何非空执行器错误都属于工具错误，即使它包装了上下文错误而相关上下文仍有效；(5) 上下文有效且错误为空属于成功。错误时返回的文本被忽略。任何已注册宿主的执行器都可以返回工具不变量哨兵；注册本身就是 v0.0.1 的信任边界，不是额外的特权或信任标记，该哨兵只用于真正的不变量失败，绝不用于普通业务错误。错误结果的工具结果文本为空，安全且关联的失败信息承载错误。
 
@@ -109,11 +113,29 @@ sequenceDiagram
 
 最低事件集合：run.started、model.started、message.delta、message.completed、model.completed、tool.started、tool.completed、tool.failed、run.completed、run.failed、run.cancelled。工具拒绝只发 tool.failed；模型失败可由终态错误表示。模型提供 Usage 时，在完成事件记录并只累计一次；未知不等于零。文本片段可能属于中间轮次，流失败不提交残缺消息，最终 RunResult 才是权威输出。
 
-Run 内序号递增。第一版单个实时消费者即可；使用有界缓冲，消费者过慢时明确报告溢出并断开，不能无限阻塞引擎或谎称无损。溢出错误与提前显式关闭的关闭错误不同，溢出在关闭后仍然报告。正常终态交付后流以 EOF 结束；被取消的读取报告上下文错误。Wait/GetRun 独立可用。终态提交后发终态事件；断开的消费者仍可 Wait。无持久化回放或重连保证，事件不得泄露凭据。
+每个事件类型的必需载荷不同，无关载荷字段为空：
+
+| 事件类型 | 必需载荷 |
+| --- | --- |
+| run.started | 除基础字段外无 |
+| model.started | StepID |
+| message.delta | MessageID、Delta |
+| message.completed | MessageID、Message |
+| model.completed | StepID；厂商上报 Usage 时带 Usage |
+| tool.started | StepID、ToolCallID |
+| tool.completed | StepID、ToolCallID |
+| tool.failed | StepID、ToolCallID、Failure |
+| run.completed | Result |
+| run.failed | Failure |
+| run.cancelled | Failure，取消原因 |
+
+Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 message.completed 共用同一个预分配 MessageID。事件跟随它所描述的提交：run.started 跟随已提交的 Running 状态；model.started 与 tool.started 跟随已记录的步骤开始；model.completed 在 message.completed 之前，两者都跟随助手消息与模型步骤的成功提交（含 Usage）。正常终态事件跟随原子终态提交；只有第 3 节的存储失败例外路径会发出带未持久化状态的 run.failed 事件。
+
+第一版单个实时消费者即可；使用有界缓冲，消费者过慢时明确报告溢出并断开，不能无限阻塞引擎或谎称无损。溢出错误与提前显式关闭的关闭错误不同，溢出在关闭后仍然报告。正常终态交付后流以 EOF 结束，正常耗尽后的关闭保留 EOF；被取消的读取报告上下文错误，且不取消 Run。关闭幂等，只断开消费者。Wait/GetRun 独立可用。断开的消费者仍可 Wait。无持久化回放或重连保证，事件不得泄露凭据。
 
 ## 6. 执行限制与错误
 
-宿主设置有限最大步数及 Run 超时；可选单调用超时不能超过 Run 截止时间。Usage 第一版仅记录，不执行 token/费用预算。取消传给适配器，但不能回滚外部副作用。
+宿主设置有限最大步数及 Run 超时；可选单调用超时，其有效值受剩余 Run 时间限制。Usage 第一版仅记录，不执行 token/费用预算。取消传给适配器，但不能回滚外部副作用。
 
 错误类别：invalid_input、session_busy、not_found、model_error、protocol_error、tool_rejected、tool_error、limit_exceeded、storage_error、internal_error、cancelled。携带安全错误描述和关联 ID。工具错误可恢复，除非无法维持内核不变量。负数、非法或溢出的 Usage 即使在未成功完成时也属于协议错误；该事件不累计任何非法或部分应用的 Usage。第一版无自动重试、降级或恢复。
 
@@ -137,6 +159,11 @@ Run 内序号递增。第一版单个实时消费者即可；使用有界缓冲�
 - 事件溢出、显式关闭、正常 EOF 与被取消读取彼此区分。
 - Created 在发出 run.started 或调用任何外部依赖之前提交为 Running；启动前取消的 Run 直接把 Created 提交为 Cancelled。
 - 系统指令按每次模型请求合成，绝不存入记录或历史。
+- 终态提交失败时，活跃 handle 以 Failed 与存储错误返回且无权威最终输出；GetRun 返回上一次成功存储的非终态快照，并用新的有界清理上下文尝试 AbortRun。清理失败时 Session 保持不可用，直到宿主介入。
+- BeginRun 是原子的：校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，出错时无部分修改。
+- 事件载荷按必需/可选表执行；序号从 1 开始，临时与最终消息事件共用一个 MessageID，model.completed 在 message.completed 之前。
+- 非流式 Provider 把完整文本与工具调用作为事件发出，再发完成事件；Wait 的上下文只取消等待本身，Wait 可多次调用。
+- 同一条助手消息内重复的 ToolCall ID 被拒绝。
 - 离线确定性测试；可选真实模型示例位于内核依赖图之外。
 
 ## 8. 暂缓

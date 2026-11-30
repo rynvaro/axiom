@@ -45,7 +45,8 @@ type RunLimits struct {
 	// positive.
 	Timeout time.Duration
 	// InvocationTimeout bounds a single model or tool invocation. Zero
-	// means no separate limit.
+	// means no separate limit. The configured value may exceed Timeout;
+	// the effective timeout is capped by the remaining run duration.
 	InvocationTimeout time.Duration
 }
 
@@ -429,9 +430,9 @@ type RunFailureNotice struct {
 	// Status is the terminal status of the failed Run (Failed or
 	// Cancelled).
 	Status RunStatus
-	// Failure is a copy of the terminal RunError of the failed Run. It is
-	// the already-safe error: internal_error or cancelled, with no
-	// invented details.
+	// Failure is a copy of the terminal RunError of the failed or
+	// cancelled Run. It is the already-safe error: internal_error or
+	// cancelled, with no invented details.
 	Failure *RunError
 	// IncompleteToolBatch reports whether the failed Run ended with an
 	// incomplete tool-call batch: omitted tool calls may already have
@@ -493,7 +494,8 @@ type RunSnapshot struct {
 	CreatedAt time.Time
 	StartedAt time.Time
 	EndedAt   time.Time
-	// Failure is the terminal error of a failed Run, nil otherwise.
+	// Failure is the terminal error of a failed or cancelled Run, nil
+	// otherwise.
 	Failure *RunError
 	// FinalMessageID identifies the final assistant message of a
 	// completed Run, or is empty when there is none.
@@ -584,7 +586,11 @@ type ModelRequest struct {
 	// Session, passed to the model so it can see that a previous Run
 	// ended abnormally. A notice carries at least the prior Run ID, its
 	// terminal status, a safe error code and message, a chronological
-	// anchor, and an incomplete-batch warning.
+	// anchor, and an incomplete-batch warning. Notices are passed in
+	// publication order, as explicitly labeled kernel-origin,
+	// non-privileged runtime data: never as a fabricated assistant
+	// answer, a tool result, an actual user utterance, or a system
+	// instruction.
 	FailureNotices []RunFailureNotice
 }
 
@@ -662,13 +668,30 @@ func (t EventType) Valid() bool {
 
 // Event is one ordered observation of a Run. Sequence numbers increase
 // within a Run. Event payloads must not expose credentials.
+//
+// Required payload fields depend on Type; unrelated payload fields are
+// absent:
+//
+//   - run.started: no payload beyond the base fields.
+//   - model.started: StepID.
+//   - message.delta: MessageID and Delta; the provisional text shares the
+//     preassigned MessageID of the later message.completed.
+//   - message.completed: MessageID and Message.
+//   - model.completed: StepID, and Usage when the provider reported any.
+//   - tool.started: StepID and ToolCallID.
+//   - tool.completed: StepID and ToolCallID.
+//   - tool.failed: StepID, ToolCallID, and Failure.
+//   - run.completed: Result.
+//   - run.failed: Failure.
+//   - run.cancelled: Failure, the cancellation reason.
 type Event struct {
 	// Version is the event schema version.
 	Version uint16
 	// RunID identifies the Run the event belongs to.
 	RunID string
-	// Sequence is the monotonically increasing sequence number of the
-	// event within its Run.
+	// Sequence is the strictly increasing sequence number of the event
+	// within its Run, starting at 1. There is no global ordering across
+	// Runs.
 	Sequence uint64
 	// Type is the type of the event.
 	Type EventType
@@ -685,10 +708,10 @@ type Event struct {
 	// Message is the committed message, for message.completed events.
 	Message *Message
 	// Usage is the token usage reported by the model, for model.completed
-	// events.
+	// events, when the provider reported any.
 	Usage *Usage
-	// Failure is the terminal or step error, for run.failed and
-	// tool.failed events.
+	// Failure is the terminal or step error, for run.failed,
+	// run.cancelled, and tool.failed events.
 	Failure *RunError
 	// Result is the terminal result, for run.completed events.
 	Result *RunResult
@@ -708,7 +731,8 @@ type RunResult struct {
 	Final *Message
 	// Usage is the accumulated token usage of the Run.
 	Usage UsageSummary
-	// Failure is the terminal error of a failed Run, nil otherwise.
+	// Failure is the terminal error of a failed or cancelled Run, nil
+	// otherwise.
 	Failure *RunError
 }
 
