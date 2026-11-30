@@ -11,7 +11,7 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Adopt Apache-2.0.
 - [x] Establish contributor workflow and issue/PR templates.
 - [ ] Choose Go or Rust, packaging and minimum toolchain version.
-- [ ] Split implementation into small issues with tests and acceptance criteria.
+- [x] Split implementation into small issues with tests and acceptance criteria ([v0.1 tracker #1](https://github.com/rynvaro/axiom/issues/1)).
 
 ## v0.1 — minimal runnable kernel
 

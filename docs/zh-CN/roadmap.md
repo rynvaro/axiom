@@ -11,7 +11,7 @@
 - [x] 采用 Apache-2.0 许可证。
 - [x] 建立贡献流程与 Issue/PR 模板。
 - [ ] 确定 Go/Rust、打包方式与最低工具链版本。
-- [ ] 拆分小型 Issue，明确测试与验收。
+- [x] 拆分小型 Issue，明确测试与验收（[v0.1 跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1)）。
 
 ## v0.1：最小可运行内核
 
