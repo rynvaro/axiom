@@ -107,6 +107,9 @@ type ToolExecutor interface {
 // clone helpers in this package are available only to the built-in
 // implementation; external implementers owe the same copy contract
 // themselves.
+//
+// The Session revision changes on reservation, release, and history
+// publication; the Run revision changes on each commit.
 type Store interface {
 	// BeginRun is one atomic operation: create the Session if absent,
 	// verify the AgentID binding, reject an occupied Session or a

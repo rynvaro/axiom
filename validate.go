@@ -258,9 +258,16 @@ func (m Message) Validate() error {
 // ModelStepID and CallID, a defined Failure code when Failure is set,
 // and, on an error result, empty Text. The error information of a failed
 // invocation lives in Failure; Text must not duplicate it. A successful
-// result may carry empty Text. Validate returns invalid_input errors;
-// when the engine rejects a normalized model response, it maps the
-// failure to protocol_error rather than forwarding invalid_input.
+// result may carry empty Text. When Failure carries a nonempty nested
+// ToolCallID, it must equal this result's CallID: a mismatch is locally
+// contradictory. An empty nested ID remains allowed. Validate returns
+// invalid_input errors; when the engine rejects a normalized model
+// response, it maps the failure to protocol_error rather than
+// forwarding invalid_input.
+//
+// Validate does not check that CallID matches a call in the originating
+// assistant message or that ModelStepID matches a recorded step; that
+// cross-message correlation belongs to the engine in issue #9.
 func (r ToolResult) Validate() error {
 	if r.ModelStepID == "" {
 		return invalidInputError("tool result: ModelStepID must not be empty")
@@ -271,6 +278,9 @@ func (r ToolResult) Validate() error {
 	if r.Failure != nil {
 		if !r.Failure.Code.Valid() {
 			return invalidInputError("tool result: Failure Code must be a defined error code")
+		}
+		if r.Failure.ToolCallID != "" && r.Failure.ToolCallID != r.CallID {
+			return invalidInputError("tool result: Failure ToolCallID must equal CallID when set")
 		}
 		if r.Text != "" {
 			return invalidInputError("tool result: Text must be empty on an error result")

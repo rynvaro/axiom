@@ -194,6 +194,15 @@ func TestMessageValidate(t *testing.T) {
 				Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed"},
 			},
 		},
+		{
+			// A nested Failure ToolCallID that matches the result's
+			// CallID is valid; an empty nested ID is also allowed.
+			ID: "m8", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "step-1",
+			ToolResult: &axiom.ToolResult{
+				ModelStepID: "step-1", CallID: "call-1",
+				Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed", ToolCallID: "call-1"},
+			},
+		},
 	}
 	for i, msg := range valid {
 		if err := msg.Validate(); err != nil {
@@ -219,6 +228,7 @@ func TestMessageValidate(t *testing.T) {
 		{"tool step mismatch", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s1", ToolResult: &axiom.ToolResult{ModelStepID: "s2", CallID: "c"}}},
 		{"tool error with text", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed"}}}},
 		{"tool unknown failure code", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Failure: &axiom.RunError{Code: "bogus", Message: "failed"}}}},
+		{"tool failure call ID mismatch", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "call-1", Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed", ToolCallID: "call-2"}}}},
 	}
 	for _, c := range invalid {
 		if err := c.msg.Validate(); err == nil {

@@ -46,7 +46,7 @@ Store.AbortRun(context, sessionID, runID)
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
-BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Session 修订号在独占、释放与历史发布时变化；Run 修订号每次提交变化。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
 
 ## 3. 状态与阶段
 
@@ -106,6 +106,7 @@ sequenceDiagram
     M-->>K: 工具参数片段
     M-->>K: 完整响应
     K->>K: 校验与提交
+    K-->>C: model.completed
     K-->>C: message.completed
     K-->>C: tool.started / tool.completed
     K-->>C: run.completed / run.failed / run.cancelled
@@ -131,7 +132,7 @@ sequenceDiagram
 
 Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 message.completed 共用同一个预分配 MessageID。事件跟随它所描述的提交：run.started 跟随已提交的 Running 状态；model.started 与 tool.started 跟随已记录的步骤开始；model.completed 在 message.completed 之前，两者都跟随助手消息与模型步骤的成功提交（含 Usage）。正常终态事件跟随原子终态提交；只有第 3 节的存储失败例外路径会发出带未持久化状态的 run.failed 事件。
 
-第一版单个实时消费者即可；使用有界缓冲，消费者过慢时明确报告溢出并断开，不能无限阻塞引擎或谎称无损。溢出错误与提前显式关闭的关闭错误不同，溢出在关闭后仍然报告。正常终态交付后流以 EOF 结束，正常耗尽后的关闭保留 EOF；被取消的读取报告上下文错误，且不取消 Run。关闭幂等，只断开消费者。Wait/GetRun 独立可用。断开的消费者仍可 Wait。无持久化回放或重连保证，事件不得泄露凭据。
+第一版单个实时消费者即可；使用有界缓冲，消费者过慢时明确报告溢出并断开，不能无限阻塞引擎或谎称无损。溢出错误与提前显式关闭的关闭错误不同，溢出在关闭后仍然报告。正常终态交付后流以 EOF 结束，正常耗尽后的关闭保留 EOF；被取消的读取报告上下文错误，且不取消 Run。关闭幂等，只断开消费者。Wait 独立可用且具权威性，包括终态存储失败的例外情形；GetRun 返回上一次成功存储的快照。断开的消费者仍可 Wait。无持久化回放或重连保证，事件不得泄露凭据。
 
 ## 6. 执行限制与错误
 
