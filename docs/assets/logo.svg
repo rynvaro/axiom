@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100" role="img" aria-labelledby="title">
+  <title id="title">Axiom triangular kernel mark</title>
+  <g fill="none" stroke="#168A80" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M120 9 L157 78 H83 Z"/>
+    <path d="M101 45 H139"/>
+    <path d="M120 9 V45"/>
+  </g>
+  <circle cx="120" cy="45" r="4" fill="#168A80"/>
+</svg>

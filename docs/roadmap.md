@@ -1,0 +1,42 @@
+# Roadmap
+
+[简体中文](zh-CN/roadmap.md) · [Home](../README.md)
+
+All items below are planned, not shipped. Priorities are dependency order, not delivery dates.
+
+## Phase 0 — design baseline
+
+- [x] Project identity, repository boundary, architecture and proposed execution specification.
+- [ ] Maintainer review of the specification and unresolved decisions.
+- [ ] Choose Go or Rust, packaging, minimum toolchain version, and license.
+- [ ] Split implementation into small issues with tests and acceptance criteria.
+
+## v0.1 — minimal runnable kernel
+
+- [ ] Domain types and in-memory store with session isolation.
+- [ ] State machine, lifecycle and finite execution limits.
+- [ ] Normalized model stream and deterministic fake model.
+- [ ] Tool registry, validation, serial execution and result correlation.
+- [ ] Basic ordered context construction and interrupted-turn handling.
+- [ ] Ordered events, consumer backpressure policy and final result.
+- [ ] Public API, cancellation and end-to-end offline tests.
+- [ ] Minimal example; optional real model adapter outside the kernel dependency graph.
+
+**Exit gate:** an offline model → tool → model run completes, emits events, records state, and handles errors, cancellation and budgets according to the specification.
+
+## Later — evidence-driven kernel mechanisms
+
+Candidates, not fixed release commitments:
+
+- Durable state/checkpoints and safe recovery (including uncertain tool side effects).
+- Pause/resume and explicit control decisions for approval.
+- Context transformation contracts and stronger usage/limit handling.
+- Parallel tools, concurrency controls, event replay and observability integration where justified.
+
+## Outside the kernel
+
+MCP adapters, provider implementations, RAG, long-term memory, summarization/compression, approval UI, token pricing, web/CLI/HTTP/SSE products, scheduling and multi-agent orchestration can evolve independently. A missing generic primitive may justify a kernel change; a product requirement alone does not.
+
+## Release policy
+
+Start with v0.x and communicate breaking changes. Consumers pin releases. Before stabilizing v1, validate the public contracts against at least two materially different consumers. Each feature should have a concrete use case, defined boundary, tests and updated documentation.
