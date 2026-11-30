@@ -8,7 +8,7 @@
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-> **Status:** Design stage. No implementation, installable library, or stable API yet.
+> **Status:** Importable Go module with the core contracts defined in issue #4; no runnable kernel or stable API yet.
 
 ## What is Axiom?
 
@@ -50,7 +50,7 @@ MCP, RAG, persistent memory, semantic compression, durable recovery, approval po
 | Document | Purpose |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Boundaries, components and extension mechanisms |
-| [Execution specification](docs/spec.md) | Proposed contracts, lifecycle, streaming and acceptance tests |
+| [Execution specification](docs/spec.md) | Agreed contracts, lifecycle, streaming and acceptance tests |
 | [Roadmap](docs/roadmap.md) | Incremental implementation plan |
 | [AGENTS.md](AGENTS.md) | Rules for human and AI contributors |
 | [Contributing](CONTRIBUTING.md) | Issue, branch, review and contribution workflow |
@@ -64,7 +64,7 @@ The kernel is implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/
 
 ### Layout
 
-The library currently consists of a single root package, `axiom`. No subpackages are created until the contracts in issue #4 require them; do not add speculative modules.
+The library consists of a single root package, `axiom`, holding the domain types and public port contracts agreed in issue #4: `types.go` (domain types and enums), `errors.go` (typed errors and sentinels), `ports.go` (interfaces), `validate.go` (contract validation and usage aggregation), and `clone.go` (internal copy helpers). No subpackages are created until a later issue requires them; do not add speculative modules.
 
 ### Local verification
 

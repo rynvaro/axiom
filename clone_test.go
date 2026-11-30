@@ -1,0 +1,115 @@
+// Internal tests for the unexported clone methods in clone.go. The clone
+// methods are unexported by design: copying is an internal kernel
+// mechanism, and public snapshots are read-only views. These tests run in
+// package axiom so they can call clone directly.
+package axiom
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestSessionSnapshotCloneIsolation(t *testing.T) {
+	original := SessionSnapshot{
+		ID: "sess-1", AgentID: "agent-1", Revision: 2,
+		History: []Message{
+			{
+				ID: "msg-1", RunID: "run-1", Role: MessageRoleUser, Text: "hi",
+			},
+			{
+				ID: "msg-2", RunID: "run-1", Role: MessageRoleAssistant,
+				ModelStepID: "step-1",
+				ToolCalls:   []ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}},
+			},
+			{
+				ID: "msg-3", RunID: "run-1", Role: MessageRoleTool,
+				ModelStepID: "step-1",
+				ToolResult:  &ToolResult{ModelStepID: "step-1", CallID: "call-1", Text: "2"},
+			},
+		},
+		FailureNotices: []RunFailureNotice{
+			{
+				RunID: "run-0", Status: RunStatusFailed,
+				Failure: &RunError{Code: ErrorInternal, Message: "boom"},
+			},
+		},
+	}
+	copied := original.clone()
+	// Mutate every mutable part of the original through its own fields.
+	original.History[0].Text = "changed"
+	original.History[1].ToolCalls[0].Name = "other"
+	original.History[2].ToolResult.Text = "changed"
+	original.FailureNotices[0].Failure.Message = "changed"
+	if copied.History[0].Text != "hi" {
+		t.Errorf("cloned history text = %q, want hi", copied.History[0].Text)
+	}
+	if copied.History[1].ToolCalls[0].Name != "calculator" {
+		t.Errorf("cloned tool call name = %q, want calculator", copied.History[1].ToolCalls[0].Name)
+	}
+	if copied.History[2].ToolResult.Text != "2" {
+		t.Errorf("cloned tool result text = %q, want 2", copied.History[2].ToolResult.Text)
+	}
+	if copied.FailureNotices[0].Failure.Message != "boom" {
+		t.Errorf("cloned notice failure = %q, want boom", copied.FailureNotices[0].Failure.Message)
+	}
+}
+
+func TestRunSnapshotCloneIsolation(t *testing.T) {
+	original := RunSnapshot{
+		ID: "run-1", SessionID: "sess-1", Revision: 3,
+		Config: RunConfig{
+			AgentID: "agent-1",
+			Tools: []ToolDefinition{
+				{Name: "calculator", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+		},
+		Status: RunStatusFailed,
+		Steps: []Step{
+			{ID: "step-1", Ordinal: 1, Kind: StepKindModel, Status: StepStatusFailed, Attempt: 1, Failure: &RunError{Code: ErrorModel, Message: "bad"}},
+		},
+		Transcript: []Message{
+			{ID: "msg-1", RunID: "run-1", Role: MessageRoleUser, Text: "hi"},
+		},
+		Failure: &RunError{Code: ErrorModel, Message: "bad"},
+	}
+	copied := original.clone()
+	original.Config.Tools[0].InputSchema[0] = 'X'
+	original.Config.Tools[0].Name = "other"
+	original.Steps[0].Failure.Message = "changed"
+	original.Transcript[0].Text = "changed"
+	original.Failure.Message = "changed"
+	if string(copied.Config.Tools[0].InputSchema) != `{"type":"object"}` {
+		t.Errorf("cloned schema bytes = %s, want original JSON", copied.Config.Tools[0].InputSchema)
+	}
+	if copied.Config.Tools[0].Name != "calculator" {
+		t.Errorf("cloned tool name = %q, want calculator", copied.Config.Tools[0].Name)
+	}
+	if copied.Steps[0].Failure.Message != "bad" {
+		t.Errorf("cloned step failure = %q, want bad", copied.Steps[0].Failure.Message)
+	}
+	if copied.Transcript[0].Text != "hi" {
+		t.Errorf("cloned transcript text = %q, want hi", copied.Transcript[0].Text)
+	}
+	if copied.Failure.Message != "bad" {
+		t.Errorf("cloned run failure = %q, want bad", copied.Failure.Message)
+	}
+}
+
+func TestCloneHandlesNilSlicesAndPointers(t *testing.T) {
+	// Cloning a zero-value snapshot must not allocate or panic, and the
+	// clone must stay nil where the original is nil.
+	original := RunSnapshot{ID: "run-1"}
+	copied := original.clone()
+	if copied.Steps != nil || copied.Transcript != nil || copied.Failure != nil {
+		t.Errorf("clone of a zero-value snapshot should keep nil fields, got %+v", copied)
+	}
+	session := SessionSnapshot{ID: "sess-1"}
+	copiedSession := session.clone()
+	if copiedSession.History != nil || copiedSession.FailureNotices != nil {
+		t.Errorf("clone of a zero-value session should keep nil fields, got %+v", copiedSession)
+	}
+	var nilErr *RunError
+	if nilErr.Clone() != nil {
+		t.Error("cloning a nil RunError should return nil")
+	}
+}
