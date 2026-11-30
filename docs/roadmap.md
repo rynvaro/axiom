@@ -11,7 +11,7 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Adopt Apache-2.0.
 - [x] Establish contributor workflow and issue/PR templates.
 - [x] Choose Go, module path and minimum toolchain version ([ADR 0001](decisions/0001-go.md)).
-- [ ] Review and agree source/package layout and concrete API contracts in #3/#4.
+- [x] Review and agree source/package layout and concrete API contracts in #3/#4.
 - [x] Split implementation into small issues with tests and acceptance criteria ([v0.0.1 tracker #1](https://github.com/rynvaro/axiom/issues/1)).
 
 ## v0.0.1 — minimal runnable kernel

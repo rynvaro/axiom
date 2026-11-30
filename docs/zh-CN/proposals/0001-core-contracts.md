@@ -2,7 +2,7 @@
 
 [English](../../proposals/0001-core-contracts.md) · [Issue #4](https://github.com/rynvaro/axiom/issues/4) · [架构](../architecture.md) · [规范](../spec.md) · [ADR 0001](../decisions/0001-go.md)
 
-**状态：提议中——需要维护者审查。** 本提案仅用于设计，不是已发布的 Go API，也不构成实施授权。在提案被接受且其语义变更同步至现有规范之前，现有规范仍是权威依据。下文的具体标识符和文件组织方式均为建议；在 #4 审查期间，可以提出语义等价、符合 Go 习惯的签名，但不得改变语义。
+**状态：维护者已接受（PR #12，2026-12-01 合并）。** 本提案现为历史文档；权威规范是 [docs/spec.md](../spec.md)（及其中文译本），已在 Issue #4 中与本提案对齐。确切的已批准 Go 签名记录在根包的代码与 GoDoc 中。#4 期间所做的签名细化见文末的验收说明。
 
 ## 1. 范围与决策摘要
 
@@ -385,3 +385,18 @@ type RunError struct {
 - [ ] 下游测试覆盖原子 Session 准入和终态发布、默认失败/取消历史隔离、可选合法前缀保留及通知编码、策略继承/覆盖/冻结及未知值拒绝、两种策略下同一 Run 的错误反馈、中断工具批次排除、失败历史原子发布及存储失败清理、调用前 Created → Running 提交、提供商完成之前的真实增量 Delta、多调用顺序、非法流及 length/content_filter 不执行工具、不成功结束的 Usage、Schema 子集接受/拒绝及错误映射优先级、溢出/显式关闭/EOF 区分、截止时间/取消竞态及重复 Wait。尽可能使用确定性同步屏障，而非依赖时间的 Sleep。
 - [ ] 在本地运行 gofmt、go vet、go test、go test -race 和 go build，记录实际 Go 版本/结果；不使用 GitHub Actions。
 - [ ] 本提案不规定源码布局，不扩大 v0.0.1 范围。此设计 PR 不关闭 #4。
+
+## 验收说明
+
+维护者在 PR #12（合并提交 af37159）中接受了本提案，并授权 #4 实现记录具体的 Go 签名。实现保留了提案语义，并做了以下细化，每项附理由：
+
+- 增加了 `RunError.Error()`：提案的形状中未列出，但 Go 错误值需要它来实现 error 接口。格式为 `code: message`，无消息时只输出 code，对 nil 接收者不 panic。
+- 在 `RunLimits`、`AgentDefinition`、`RunRequest`、`RunConfig`、`ToolDefinition`、`Step`、`Message`、`ToolResult` 上增加了 `Validate` 方法。它们编码本提案所述的契约前置条件与角色不变量（例如助手消息“文本或工具调用二选一”规则、工具步骤父 ID 规则），失败时返回 code 为 `invalid_input` 的 `*RunError`。
+- 增加了 `UsageSummary.Add`。它编码第 4 节的累计规则：每次模型调用恰好调一次（无可用 Usage 的调用传 nil），每个上报值恰好计一次，溢出时失败而非回绕，非法或溢出的值报 `protocol_error` 且该事件不应用任何累计。
+- 增加了未导出的 `clone` 拷贝方法（快照、消息、步骤、配置、工具定义）。它们实现第 2 节的拷贝/所有权规则。之所以未导出，是因为拷贝属于内核内部机制，公开快照是只读视图；只有本包内的存储与引擎需要生成副本。
+- 在枚举类型上增加了 `Valid()`，在 `RunStatus` 上增加了 `IsTerminal()`，在 `FinishReason` 上增加了 `IsSuccessful()`。它们编码第 4 节与第 8 节的状态机与完成规则，使适配器与引擎无需重复写 switch 语句。
+- 领域类型未加 JSON 标签。序列化形态为 Go 默认 JSON 编码；已测试往返序列化，但稳定的 wire 格式是后续决策，不属于 #4。
+- #4 未定义 `Kernel` 类型或 `Start`/`GetRun`。按第 9 节，引擎属于 Issue #9；#4 只定义引擎据以实现的契约类型与接口。
+- 终态 `RunSnapshot` 的 `Phase` 为零值。提案说明阶段仅在 Running 时有意义，但未规定终态值；零值是自然的 Go 选择。
+- `RunError` 值用结构体字面量构造，未增加构造函数，以保持公开接口最小。
+- Issue #4 的后续审查清单（PR #12 审查提出的 8 个二阶问题）已在 #4 的契约、GoDoc 与规范中解决：任何已注册宿主的执行器都可以返回 `ErrToolInvariant`（注册即信任边界）；合成的系统消息只存在于每次的 `ModelRequest` 中；错误结果的 `ToolResult.Text` 为空；空助手响应属于协议错误；严格的重复键 JSON 解析与 Schema 关键字 allowlist 由 Issue #7 负责；无法识别的厂商完成原因属于协议错误；非法 Usage 属于协议错误。这些项目的子系统行为测试属于清单中指定的下游 Issue，不属于 #4。

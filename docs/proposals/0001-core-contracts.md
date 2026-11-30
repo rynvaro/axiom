@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/proposals/0001-core-contracts.md) · [Issue #4](https://github.com/rynvaro/axiom/issues/4) · [Architecture](../architecture.md) · [Specification](../spec.md) · [ADR 0001](../decisions/0001-go.md)
 
-**Status: Proposed — maintainer review required.** This is a design-only proposal, not a released Go API or permission to implement. The existing specification remains authoritative until the proposal is accepted and its semantic changes are reconciled into that specification. Exact identifiers and file organization below are recommendations; equivalent idiomatic Go signatures may be proposed during #4 review without changing semantics.
+**Status: Accepted by the maintainer (PR #12, merged 2026-12-01).** This proposal is now historical; the normative specification is [docs/spec.md](../spec.md) (and its Chinese translation), reconciled with this proposal in issue #4. The exact approved Go signatures are recorded in the code and GoDoc of the root package. See the acceptance note at the end of this document for the signature refinements made during #4.
 
 ## 1. Scope and decision summary
 
@@ -385,3 +385,18 @@ Contracts must not import concrete adapters or engine implementation. Keep depen
 - [ ] Downstream tests cover atomic session admission and terminal publication, default failed/cancelled history isolation, opt-in valid-prefix retention and notice encoding, policy inheritance/override/freeze and unknown-value rejection, same-Run error feedback under both policies, exclusion of interrupted tool batches, atomic failure publication and store-error cleanup, Created → Running commit before invocation, true incremental deltas before provider completion, multi-call ordering, malformed streams and length/content_filter without tool execution, usage on unsuccessful completion, schema subset acceptance/rejection and error-mapping precedence, overflow/explicit close/EOF distinction, deadline/cancel races and repeated Wait. Use deterministic barriers rather than timing-dependent sleeps where possible.
 - [ ] Local gofmt, go vet, go test, go test -race and go build checks with actual Go versions/results; no GitHub Actions.
 - [ ] No source layout is mandated by this proposal; no expansion of the v0.0.1 scope. This design PR does not close #4.
+
+## Acceptance note
+
+The maintainer accepted this proposal in PR #12 (merge commit af37159) and authorized the #4 implementation to record the concrete Go signatures. The implementation kept the proposal semantics and made the following refinements, each with its rationale:
+
+- `RunError.Error()` was added: the proposal shapes omitted it, but a Go error value needs it to implement the error interface. It renders as `code: message`, or the code alone, and never panics on a nil receiver.
+- `Validate` methods were added on `RunLimits`, `AgentDefinition`, `RunRequest`, `RunConfig`, `ToolDefinition`, `Step`, `Message`, and `ToolResult`. They encode the contract preconditions and role invariants stated in this proposal (for example, the assistant text-or-tool-calls rule and the tool-step parent-ID rule). They return `*RunError` with code `invalid_input`.
+- `UsageSummary.Add` was added. It encodes the aggregation rules of §4: one call per model attempt (nil Usage for an attempt with no usable usage), each reported value counted once, overflow failing instead of wrapping, and invalid or overflowing values reported as `protocol_error` with nothing applied from that event.
+- Copy helpers were added as unexported `clone` methods on snapshots, messages, steps, configuration, and tool definitions. They implement the copy/ownership rule of §2. They are unexported because copying is an internal kernel mechanism and public snapshots are read-only views; the store and engine in this package are the only callers.
+- `Valid()` was added on the enum types, `IsTerminal()` on `RunStatus`, and `IsSuccessful()` on `FinishReason`. They encode the lifecycle and finish rules of §4 and §8 so that adapters and the engine can test them without repeating switch statements.
+- No JSON tags were added to the domain types. The wire shape is the default Go JSON encoding; the serialization round-trip is tested, but a stable wire format is a later decision, not part of #4.
+- No `Kernel` type or `Start`/`GetRun` was defined in #4. The engine is issue #9, per §9; #4 defines only the types and ports the engine will implement against.
+- A terminal `RunSnapshot` carries the zero value for `Phase`. The proposal states that phase is meaningful only while Running but does not specify the terminal value; the zero value is the natural Go choice.
+- `RunError` values are constructed with struct literals; no constructor was added, to keep the public surface minimal.
+- The follow-up review checklist of issue #4 (eight second-order items from the PR #12 review) was resolved in the #4 contracts, GoDoc, and specification as follows: any host-registered executor may return `ErrToolInvariant` (registration is the trust boundary); the synthesized system message exists only in each `ModelRequest`; `ToolResult.Text` is empty on error results; an empty assistant response is a protocol error; strict duplicate-key JSON parsing and schema keyword allowlist enforcement belong to issue #7; unrecognized provider finish reasons are protocol errors; invalid Usage is a protocol error. Subsystem behavior tests for these items belong to the downstream issues named in the checklist, not to #4.

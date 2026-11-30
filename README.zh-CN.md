@@ -6,7 +6,7 @@
   <p><a href="README.md">English</a> | 简体中文</p>
 </div>
 
-> **状态：** 设计阶段，尚无实现、可安装库或稳定 API。
+> **状态：** 核心契约已在 Issue #4 中确定；引擎、存储、模型流与工具注册表尚未实现。尚无可运行内核、可安装库或稳定 API。
 
 Axiom 是独立发布、可嵌入的 Agent 执行内核。它负责一次 Agent Run 的基础执行机制：模型交互、工具协调、状态转换、上下文组装、执行限制和事件。
 
@@ -43,7 +43,7 @@ MCP、RAG、长期记忆、语义压缩、跨进程恢复、审批策略、分�
 | [开发约束](AGENTS.md) | 人类及 AI 贡献者规范（英文权威版本） |
 | [贡献指南](docs/zh-CN/contributing.md) | Issue、分支、PR 和审查流程 |
 
-英文是设计的权威版本。中文同步维护。内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。目前只有一个根包 `axiom`，在 #4 的契约需要之前不新建子包。
+英文是设计的权威版本。中文同步维护。内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。目前只有一个根包 `axiom`，其中是 Issue #4 确定的领域类型与公开接口契约：types.go（领域类型与枚举）、errors.go（类型化错误与哨兵）、ports.go（接口）、validate.go（契约校验与 Usage 累计）、clone.go（内部拷贝辅助）。后续 Issue 需要之前不新建子包。
 
 ## 开发验证
 
