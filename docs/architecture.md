@@ -25,34 +25,13 @@ The right column is not a promise to implement those features in Axiom. A generi
 
 ## 2. Layers and dependency direction
 
-```mermaid
-flowchart TD
-    CLI["CLI / server / agent application"] --> K
-    CLI --> A["Concrete adapters"]
-    A --> K
-    subgraph K["Axiom (independent library)"]
-      API["Public API"] --> E["Execution engine"]
-      E --> D["Domain model / state transitions"]
-      E --> C["Context assembly"]
-      E --> L["Execution control"]
-      E --> EV["Event stream"]
-      E --> PORTS["Model / Tool / Store contracts"]
-    end
-    OBS["External observers"] --> K
-```
+![Source dependency direction](assets/diagrams/dependency-direction.svg)
 
-Arrows are **source dependency** directions between external components and the kernel. Inside the kernel they show logical relationships. Concrete adapters implement kernel-owned contracts. The outer composition root injects dependencies; the kernel must not import adapter packages. Keep internals private unless a real consumer needs a public contract. Do not require dynamic plugin loading or a dependency injection framework.
+Arrows indicate external source dependencies; boxes inside the kernel show logical components. Concrete adapters implement kernel-owned contracts. The outer composition root injects dependencies; the kernel must not import adapter packages. Keep internals private unless a real consumer needs a public contract. Do not require dynamic plugin loading or a dependency injection framework.
 
 ## 3. Domain model
 
-```mermaid
-erDiagram
-    AGENT_DEFINITION ||--o{ SESSION : configured_for
-    SESSION ||--o{ RUN : contains
-    RUN ||--o{ STEP : executes
-    RUN ||--o{ EVENT : emits
-    SESSION ||--o{ MESSAGE : records
-```
+![Domain model](assets/diagrams/domain-model.svg)
 
 An Agent definition describes instructions and available capabilities, not a live execution. A Session is the conversation boundary; a Run is one bounded invocation; a Step is a recorded model invocation or individual tool invocation. Messages are durable-shaped semantic records, not provider wire objects. See [specification](spec.md) for ownership and mutation rules.
 
@@ -96,14 +75,11 @@ The engine owns the loop and validates transitions. A for-loop may drive it; the
 
 Events are transport-independent. A server can translate them into SSE; a CLI can render them; an observer can aggregate usage. Event consumers cannot mutate the execution through the event channel. Define explicit control APIs when mutation is needed.
 
-```mermaid
-flowchart LR
-    M["Model stream"] --> E["Kernel engine"]
-    E --> V["Normalized events"]
-    V --> UI["CLI / SSE adapter"]
-    V --> O["Metrics / traces"]
-    E --> S["State store"]
-```
+![Event stream](assets/diagrams/event-stream.svg)
+
+### External composition boundary
+
+The kernel is unaware of coordination between agents. Consumers can compose independent Runs in separate Sessions using the existing Start / Wait / GetRun / Cancel contracts and per-run ordered events. The consumer transforms a completed Run's result into the next Run's input. Current contracts provide text input, final results and correlation identifiers, without requiring message routing, shared artifact storage, task dependencies or global budgets in the kernel. A Session still permits only one active Run; the host and adapters must ensure concurrency safety of shared adapters and external resources. If a concrete use case needs structured input/output, artifact references, suspension/resumption or cross-run correlation, evaluate existing interfaces first and add only the necessary generic mechanisms. These are not new v0.1 commitments.
 
 ## 6. Reliability and trust boundaries
 

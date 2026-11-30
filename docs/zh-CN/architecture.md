@@ -23,34 +23,13 @@ Axiom 是独立的执行库，而不是空壳或完整产品。最小执行单�
 
 ## 2. 分层与依赖
 
-```mermaid
-flowchart TD
-    CLI["CLI / Server / Agent 应用"] --> K
-    CLI --> A["具体适配器"]
-    A --> K
-    subgraph K["Axiom 独立库"]
-      API["公开 API"] --> E["执行引擎"]
-      E --> D["领域模型 / 状态转换"]
-      E --> C["上下文组装"]
-      E --> L["执行控制"]
-      E --> EV["事件流"]
-      E --> PORTS["Model / Tool / Store 契约"]
-    end
-    OBS["外部观察者"] --> K
-```
+![依赖方向](../assets/diagrams/dependency-direction.svg)
 
-外部箭头表示代码依赖方向，内核内部表示逻辑关系。适配器实现内核契约，应用负责组装；内核不导入适配器。没有真实需求时不暴露内部实现，也不引入动态插件或依赖注入框架。
+箭头表示外部模块的代码依赖方向，内核内部方框表示逻辑组成。适配器实现内核契约，应用负责组装；内核不导入适配器。没有真实需求时不暴露内部实现，也不引入动态插件或依赖注入框架。
 
 ## 3. 领域模型
 
-```mermaid
-erDiagram
-    AGENT_DEFINITION ||--o{ SESSION : configured_for
-    SESSION ||--o{ RUN : contains
-    RUN ||--o{ STEP : executes
-    RUN ||--o{ EVENT : emits
-    SESSION ||--o{ MESSAGE : records
-```
+![领域模型](../assets/diagrams/domain-model.svg)
 
 AgentDefinition 定义指令和能力；Session 是对话边界；Run 是一次有限执行；Step 是一次模型调用或单个工具调用。Message 是可记录的语义结构，而非厂商协议数据。详见[执行规范](spec.md)。
 
@@ -92,16 +71,13 @@ sequenceDiagram
 | Event | 观察执行、不直接干预 | 必需 |
 | Hook / Policy | 检查或干预执行 | 有实际需求时再实现 |
 
-```mermaid
-flowchart LR
-    M["模型流"] --> E["内核引擎"]
-    E --> V["标准事件"]
-    V --> UI["CLI / SSE 适配器"]
-    V --> O["指标 / Trace"]
-    E --> S["状态存储"]
-```
+![事件流](../assets/diagrams/event-stream.svg)
 
 事件与传输协议无关，消费者不能通过事件通道改变执行；控制通过显式 API 完成。
+
+### 外部组合边界
+
+内核不感知 Agent 间的协作关系。外部消费者可以通过已有 Start / Wait / GetRun / Cancel 和按 Run 有序的事件，在不同 Session 中组合独立执行；前一次 Run 的结果由消费者转换为下一次 Run 的输入。当前契约提供文本输入、最终结果及关联标识，不要求内核实现消息路由、共享产物存储、任务依赖或全局预算。同一 Session 仍只允许一个活跃 Run；共享适配器和外部资源的并发安全需由宿主与适配器保证。若真实用例需要结构化输入输出、产物引用、暂停恢复或跨 Run 关联，先评估现有接口，再按需扩展通用机制；这些不是 v0.1 的新增承诺。
 
 ## 6. 可靠性与信任边界
 

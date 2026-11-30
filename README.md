@@ -27,25 +27,7 @@ Inspired by the separation of mechanism and policy in operating-system kernels, 
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    A["Applications / CLI / API server"] --> P["Public API"]
-    P --> K
-    subgraph K["Axiom Kernel"]
-      E["Execution engine / state machine"]
-      L["Lifecycle and execution limits"]
-      C["Context assembly"]
-      V["Event emission"]
-      E --- L
-      E --- C
-      E --- V
-    end
-    K --> I["Extension contracts"]
-    I --> M["Model adapter"]
-    I --> T["Tool adapter"]
-    I --> S["State store"]
-    V --> O["External event consumers"]
-```
+![Axiom kernel architecture](docs/assets/diagrams/architecture.svg)
 
 Arrows indicate runtime interaction, not package import direction. Adapters implement contracts owned by the kernel; the application composes them.
 

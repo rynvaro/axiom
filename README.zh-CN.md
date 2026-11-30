@@ -23,25 +23,7 @@ Axiom 是独立发布、可嵌入的 Agent 执行内核。它负责一次 Agent 
 
 ## 架构
 
-```mermaid
-flowchart TD
-    A["应用 / CLI / API Server"] --> P["公开 API"]
-    P --> K
-    subgraph K["Axiom Kernel"]
-      E["执行引擎 / 状态机"]
-      L["生命周期与执行限制"]
-      C["上下文组装"]
-      V["事件输出"]
-      E --- L
-      E --- C
-      E --- V
-    end
-    K --> I["扩展契约"]
-    I --> M["模型适配器"]
-    I --> T["工具适配器"]
-    I --> S["状态存储"]
-    V --> O["外部事件消费者"]
-```
+![Axiom 内核架构](docs/assets/diagrams/architecture.svg)
 
 箭头表示运行时交互，不是代码依赖方向。适配器实现内核定义的契约，由应用组装。
 
