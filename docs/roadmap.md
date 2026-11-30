@@ -8,7 +8,9 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 
 - [x] Project identity, repository boundary, architecture and proposed execution specification.
 - [ ] Maintainer review of the specification and unresolved decisions.
-- [ ] Choose Go or Rust, packaging, minimum toolchain version, and license.
+- [x] Adopt Apache-2.0.
+- [x] Establish contributor workflow and issue/PR templates.
+- [ ] Choose Go or Rust, packaging and minimum toolchain version.
 - [ ] Split implementation into small issues with tests and acceptance criteria.
 
 ## v0.1 — minimal runnable kernel

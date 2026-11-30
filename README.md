@@ -53,12 +53,17 @@ MCP, RAG, persistent memory, semantic compression, durable recovery, approval po
 | [Execution specification](docs/spec.md) | Proposed contracts, lifecycle, streaming and acceptance tests |
 | [Roadmap](docs/roadmap.md) | Incremental implementation plan |
 | [AGENTS.md](AGENTS.md) | Rules for human and AI contributors |
+| [Contributing](CONTRIBUTING.md) | Issue, branch, review and contribution workflow |
 | [Chinese documentation](README.zh-CN.md) | Simplified Chinese edition |
 
 English is the canonical design language. Chinese documents are maintained alongside it.
 
 ## Development
 
-The repository currently contains design documents only. The implementation language (Go or Rust), packaging and license are not yet finalized. Do not interpret the proposed interfaces as a released API.
+The repository currently contains design documents only. The implementation language (Go or Rust), packaging and toolchain are not yet finalized. Do not interpret the proposed interfaces as a released API.
 
 See the roadmap for implementation order.
+
+## License
+
+Axiom is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
