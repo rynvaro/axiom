@@ -43,7 +43,19 @@ MCP、RAG、长期记忆、语义压缩、跨进程恢复、审批策略、分�
 | [开发约束](AGENTS.md) | 人类及 AI 贡献者规范（英文权威版本） |
 | [贡献指南](docs/zh-CN/contributing.md) | Issue、分支、PR 和审查流程 |
 
-英文是设计的权威版本。中文同步维护。目前仅包含文档，内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。源码及包目录结构暂不确定。
+英文是设计的权威版本。中文同步维护。内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。目前只有一个根包 `axiom`，在 #4 的契约需要之前不新建子包。
+
+## 开发验证
+
+不使用 GitHub Actions。提交或更新 PR 前请在本地运行以下检查，并报告 Go 版本与实际结果；有条件时同时在 Go 1.26 和 Go 1.27 上验证。
+
+```sh
+test -z "$(gofmt -l .)"
+go vet ./...
+go test ./...
+go test -race ./...
+go build ./...
+```
 
 ## 许可证
 

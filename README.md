@@ -60,7 +60,23 @@ English is the canonical design language. Chinese documents are maintained along
 
 ## Development
 
-The repository currently contains design documents only. The kernel will be implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/axiom`. See [the accepted engineering decision](docs/decisions/0001-go.md). Source and package layout remain undecided. Do not interpret the proposed interfaces as a released API.
+The kernel is implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/axiom`. See [the accepted engineering decision](docs/decisions/0001-go.md). Do not interpret the proposed interfaces in `docs/spec.md` as a released API.
+
+### Layout
+
+The library currently consists of a single root package, `axiom`. No subpackages are created until the contracts in issue #4 require them; do not add speculative modules.
+
+### Local verification
+
+No GitHub Actions workflow is used. Run these checks locally before opening or updating a PR, and report the Go version and actual results. Verify on Go 1.26 and Go 1.27 when available.
+
+```sh
+test -z "$(gofmt -l .)"
+go vet ./...
+go test ./...
+go test -race ./...
+go build ./...
+```
 
 See the roadmap for implementation order.
 
