@@ -10,7 +10,7 @@ Define the shared contracts required by #5 (store), #6 (model), #7 (tools), #8 (
 
 | Decision | Recommendation | Alternative and trade-off |
 | --- | --- | --- |
-| D1. History publication | Stage the entire Run transcript; atomically publish it to Session only on successful completion. Failed/cancelled Runs remain inspectable. | Publish each completed model/tool round immediately: preserves partial progress but complicates failed-turn semantics and later context. This is an explicit refinement of spec §4, requiring approval. |
+| D1. History publication | Stage the entire Run transcript; publish atomically at terminal commit. Default isolate Failed/Cancelled history; opt in to retain a valid prefix and a typed terminal notice. Execution traces are independent. | Unconditional isolation loses cross-Run failure context; unconditional retention risks incomplete tool chains. The maintainer accepted the configurable two-policy direction; reconcile spec §4 on proposal acceptance. |
 | D2. Model and event streams | Context-aware pull streams (Next/Close), bounded nonblocking public event queue. | Channels alone are idiomatic but require an additional error/termination mechanism and careful producer cancellation. |
 | D3. Session ownership | Atomic per-session reservation with Run ID as owner; revision-checked atomic writes. | A process-local engine mutex alone cannot guarantee correctness when several engine instances share a Store. |
 | D4. Cancellation | Cooperative adapters; one terminal outcome, no claim of hard preemption or rollback. | Detaching arbitrary stuck tools can release resources too early and permit overlapping side effects. |
@@ -24,7 +24,7 @@ flowchart TD
     A["AgentDefinition (host configuration)"] --> R["Run configuration snapshot"]
     S["Session (published history)"] --> R
     R --> X["Run transcript + steps + outcome"]
-    X -->|successful terminal commit only| S
+    X -->|atomic terminal publication by policy| S
     X --> E["Per-run event stream"]
     R --> M["Model request = instructions + history + current transcript"]
 ```
@@ -36,12 +36,20 @@ ID contracts: AgentID and SessionID are nonempty opaque host identifiers; RunID 
 ### Illustrative Go shapes
 
 ```go
+type FailureHistoryPolicy uint8
+
+const (
+    FailureHistoryIsolate FailureHistoryPolicy = iota
+    FailureHistoryRetain
+)
+
 type AgentDefinition struct {
     ID string
     Instructions string
     ModelRef string
     AllowedTools []string
     DefaultLimits RunLimits
+    FailureHistoryPolicy FailureHistoryPolicy // Zero value isolates.
 }
 type RunLimits struct {
     MaxSteps int
@@ -53,6 +61,7 @@ type RunRequest struct {
     Agent AgentDefinition
     Input string
     Limits *RunLimits // Optional complete override, not a field merge.
+    FailureHistoryPolicy *FailureHistoryPolicy // Nil inherits Agent default.
 }
 type RunConfig struct {
     AgentID string
@@ -60,11 +69,19 @@ type RunConfig struct {
     ModelRef string
     Tools []ToolDefinition
     Limits RunLimits
+    FailureHistoryPolicy FailureHistoryPolicy // Resolved at Start.
 }
 type SessionSnapshot struct {
     ID, AgentID, ActiveRunID string
     Revision uint64
     History []Message
+    FailureNotices []RunFailureNotice
+}
+type RunFailureNotice struct {
+    RunID, AfterMessageID string
+    Status RunStatus // Failed or Cancelled.
+    Failure *RunError // Sanitized terminal reason.
+    IncompleteToolBatch bool // Effects may have occurred in omitted calls.
 }
 type RunSnapshot struct {
     ID, SessionID string
@@ -112,6 +129,8 @@ Use typed enums for status, phase, role, step kind/status and error category. Te
 
 All mutable slices/maps/byte buffers/pointers crossing the kernel boundary are copied or have documented exclusive ownership. Public snapshots are copies; external mutation must not change stored state. Freeze resolved allowed definitions and executor references at Start; executors remain live runtime dependencies, not stored configuration. Concurrent safety of shared adapters and external resources is a host/adapter obligation. Validate nonempty IDs, positive MaxSteps/Timeout and nonnegative InvocationTimeout before reserving a Session. No implicit default unlimited run.
 
+FailureHistoryPolicy is configured by the host: the zero value isolates failed history; RunRequest may override the AgentDefinition default (nil inherits, a non-nil pointer to Isolate explicitly overrides Retain). Resolve and validate the enum before session reservation; unknown values are invalid_input. Freeze the resolved policy in RunConfig for the lifetime of the Run. It controls only publication of this Run at terminal commit, not earlier published history, execution trace retention or same-Run tool feedback.
+
 ## 3. Public API and lifetime
 
 ```go
@@ -150,6 +169,7 @@ type Model interface {
 type ModelRequest struct {
     ModelRef string
     Messages []Message
+    FailureNotices []RunFailureNotice // Host-origin context, not dialogue.
     Tools []ToolDefinition
 }
 type ModelStream interface {
@@ -187,7 +207,7 @@ One model invocation receives an ordered stream with these tagged events:
 
 Unknown kinds, duplicate call IDs, deltas for undeclared calls, inconsistent finish reason or EOF before completed are protocol failures. A completion with tool_calls requires at least one call; stop requires none. Truncation/provider content-filter termination must be reported as a failure rather than a successful complete answer. The kernel stops consuming at completed and closes the stream; adapter must not emit further semantic events. A non-streaming adapter may emit its full text/calls followed by completed; do not fake token-by-token streaming.
 
-Build ModelRequest from system instruction, published Session history and the current Run transcript. Never execute argument fragments; validate assembled calls after completed. Ordinary malformed JSON arguments are tool rejection results, distinct from malformed stream envelopes.
+Build ModelRequest from system instruction, published Session history, its typed failure notices and the current Run transcript. FailureNotices is copied from the reserved Session snapshot; each notice is anchored after the retained message identified by (RunID, AfterMessageID). Preserve chronological order. The model adapter must convey notices as explicitly labeled kernel-origin, non-privileged runtime data, not a fabricated assistant answer, tool result, actual user utterance or system instruction. Provider-specific encoding belongs to the adapter; if safe faithful encoding is unavailable, return a protocol error rather than silently discard notices or elevate their authority. Never execute argument fragments; validate assembled calls after completed. Ordinary malformed JSON arguments are tool rejection results, distinct from malformed stream envelopes.
 
 Usage fields are optional independently: nil means unknown, zero means a known zero. Validate nonnegative counts; do not fabricate TotalTokens from partial data or substitute zero. Increment ModelInvocations for each model attempt once (including failed attempts). On completed, add each reported value once and increment its ReportedInvocations. KnownSum is a known subtotal, not an exact total unless ReportedInvocations equals ModelInvocations. Fail on arithmetic overflow rather than wrap. Providers and stream implementations must honor context cancellation, return promptly when cancelled, and make Close idempotent and nonblocking with respect to remote work. Never spawn an unbounded goroutine merely to hide an adapter that ignores context.
 
@@ -208,7 +228,7 @@ type ToolExecutor interface {
 
 Registry is host-owned; resolve each allowed name at Start and capture matching immutable definitions and live executors. Reject invalid registry entries/configuration (including invalid schemas) before accepting the Run. A model-selected name outside the snapshot/allowlist is rejected; no implicit shell/network/file authority. #7 implements actual registry/schema checks; #4 defines contracts. Propose a documented supported JSON Schema dialect and validator behavior in #4/#7 before implementation; avoid silently claiming full dialect support. At minimum object parameters, required fields, primitive types, nested objects/arrays and additionalProperties must be correctly validated; unsupported schema features must be rejected during registration, not ignored. A mature reviewed validator is allowed per ADR.
 
-Every attempted call consumes one step, even if rejected before invoking a tool. Validate complete JSON, schema and allowlist before Execute; only valid calls reach executors. The engine, not the executor, generates the correlated ToolResult. Ordinary tool errors and rejections are safe structured results for the model; cancellation/deadline or invariant failure is fatal to the Run. The executor must obey the passed context; cancelling cannot undo effects already performed. No retries, parallel tool execution or implicit fallback in this version. Never automatically replay side effects.
+Every attempted call consumes one step, even if rejected before invoking a tool. Validate complete JSON, schema and allowlist before Execute; only valid calls reach executors. The engine, not the executor, generates the correlated ToolResult. Ordinary tool errors and rejections are safe structured results for the model; cancellation/deadline or invariant failure is fatal to the Run. Always include committed, correlated tool error results in the next model request within the same Run if execution can continue, irrespective of FailureHistoryPolicy. The model may decide to correct arguments, use another allowed tool or explain the failure; this is a new budgeted call, not a kernel retry. The executor must obey the passed context; cancelling cannot undo effects already performed. No retries, parallel tool execution or implicit fallback in this version. Never automatically replay side effects.
 
 ## 6. Store, session isolation and failure atomicity
 
@@ -228,9 +248,20 @@ type RunCommit struct {
 
 BeginRun is one atomic operation: create Session if absent, verify AgentID binding, reject an occupied Session or duplicate RunID, record Created Run (including user message), reserve Session by RunID and return snapshots with assigned revisions. No partial mutations on error. A shared Store must coordinate all callers, including multiple Kernel instances. Different Sessions may execute concurrently. Session revision changes on reservation/release/history publication; Run revision changes on each commit. Start uses the returned Session history as its stable prefix. v0.0.1 offers no public history mutation operation.
 
-CommitRun checks identity, active reservation and expected Run revision, copies the supplied complete next snapshot and increments Run revision; terminal commit also releases the reservation atomically. On Completed, append the entire validated transcript (input through final assistant response) to Session history in the same transaction. Failed/Cancelled terminal commits leave Session history unchanged. No partial commits on error. Entire snapshots are an initial simplicity trade-off, not a durable storage format or performance guarantee; #4 may propose a delta-based representation preserving identical atomicity.
+CommitRun checks identity, active reservation and expected Run revision, copies the supplied complete next snapshot and increments Run revision; terminal commit also releases the reservation atomically. On Completed, append the entire validated transcript (input through final assistant response) to Session history in the same transaction, regardless of policy. For Failed/Cancelled, apply the frozen policy described below in that same transaction. History messages and notices, terminal Run state and reservation release are atomic. No partial commits on error. Entire snapshots are an initial simplicity trade-off, not a durable storage format or performance guarantee; #4 may propose a delta-based representation preserving identical atomicity.
 
-**D1 requires approval:** unlike a partially published conversation, a failed or cancelled Run never changes model-visible Session history. Its staged transcript, completed tool results and recorded steps remain inspectable via Run snapshot. Partial streaming text is not a committed Message. This removes dangling tool calls from subsequent context. It does not erase external side effects or guarantee users can refer to failed turns in a later prompt.
+### Failure history publication (D1)
+
+| Policy | Failed / Cancelled terminal commit |
+| --- | --- |
+| FailureHistoryIsolate (default) | Publish no messages or failure notices from this Run. Previous Session history is unchanged. |
+| FailureHistoryRetain | Append the longest valid committed transcript prefix and one typed RunFailureNotice, in order. |
+
+Retain preserves the recorded user input and complete assistant messages, with each assistant tool-call batch included only if every call has exactly one complete correlated tool result (success or error). If a batch is incomplete, exclude the entire batch (assistant call message and its results) and any suffix from the published prefix; do not fabricate tool results or replay calls. Uncommitted streaming deltas never enter history. If the Run fails before a model response, retain the recorded user input and terminal notice. The notice identifies the Run, terminal status, sanitized error code/reason and the last retained message ID, and flags an omitted incomplete tool batch when applicable. A missing reason is represented by a safe terminal status/code, not invented details. If an incomplete batch was omitted, the notice warns that omitted calls may already have had external effects and must not be assumed safe to repeat. No LLM-generated summaries, configurable filters or policy plugins in v0.0.1.
+
+The engine determines the valid publication from its committed transcript and resolved policy; Store CommitRun enforces the atomic terminal publication contract, with the exact division of validation helpers agreed in #4/#5/#9. Never alter previous history entries, inject partial messages or treat the notice as an instruction. Later Runs receive already published notices through ModelRequest even if their own policy is Isolate; that policy controls their own future publication only.
+
+Execution trace retention is independent of policy: the recorded transcript, completed tool results and steps remain inspectable via Run snapshot. Neither policy rolls back external effects. Storage failure can prevent publication under either policy, as described below. D1's configurable direction is accepted by the maintainer; the concrete contracts remain part of this proposal pending review.
 
 Store errors are fatal, not ordinary tool results. If a terminal commit itself fails, the handle still resolves with Failed/storage_error and no authoritative final output; GetRun may show the last successfully stored nonterminal snapshot. Attempt AbortRun with a fresh bounded cleanup context (not the already cancelled run context). AbortRun is idempotent, owner-checked, releases only that Run's reservation, never publishes history, and does not delete recorded evidence. If cleanup fails, report it and leave the Session unavailable until host intervention rather than risk two writers. This is an explicit exception to the normal terminal-commit/terminal-event invariant and the previous unconditional release language; it must be reflected in spec on acceptance. Store implementations must provide definite all-or-nothing error semantics; uncertain distributed commits are out of scope.
 
@@ -318,6 +349,6 @@ Contracts must not import concrete adapters or engine implementation. Keep depen
 - [ ] Maintainer accepts D1–D6 or requests changes before implementation.
 - [ ] #4 reconciles the accepted proposal with spec.md and Chinese translation; no competing normative documents. Record exact approved Go signatures in code/GoDoc.
 - [ ] Contract tests cover IDs/correlation, serialization without live objects, enum/role invariants, optional usage (including zero), and mutation isolation where helper code exists.
-- [ ] Downstream tests cover atomic session admission and terminal publication, failed/cancelled history isolation, store-error cleanup, true incremental deltas before provider completion, multi-call ordering, malformed streams, validation rejection, overflow/close, deadline/cancel races and repeated Wait. Use deterministic barriers rather than timing-dependent sleeps where possible.
+- [ ] Downstream tests cover atomic session admission and terminal publication, default failed/cancelled history isolation, opt-in valid-prefix retention and notice encoding, policy inheritance/override/freeze and unknown-value rejection, same-Run error feedback under both policies, exclusion of interrupted tool batches, atomic failure publication and store-error cleanup, true incremental deltas before provider completion, multi-call ordering, malformed streams, validation rejection, overflow/close, deadline/cancel races and repeated Wait. Use deterministic barriers rather than timing-dependent sleeps where possible.
 - [ ] Local gofmt, go vet, go test, go test -race and go build checks with actual Go versions/results; no GitHub Actions.
 - [ ] No source layout is mandated by this proposal; no expansion of the v0.0.1 scope. This design PR does not close #4.

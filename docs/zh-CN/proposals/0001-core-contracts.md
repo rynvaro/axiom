@@ -10,7 +10,7 @@
 
 | 决策 | 推荐方案 | 替代方案及取舍 |
 | --- | --- | --- |
-| D1. 历史发布 | 暂存整个 Run 的对话记录，仅在成功完成时原子发布至 Session。失败或取消的 Run 仍可查询。 | 每次模型/工具轮次完成后立即发布：保留部分进度，但会使失败轮次语义及后续上下文更复杂。这是对规范 §4 的明确细化，需要批准。 |
+| D1. 历史发布 | 暂存整个 Run 的对话记录，在终态提交时原子发布。默认隔离 Failed/Cancelled 历史；可选择保留合法前缀及类型化终止通知。执行记录独立保留。 | 无条件隔离会丢失跨 Run 的失败上下文；无条件保留可能引入不完整工具链。维护者已接受可配置的两种策略方向；提案接受后同步规范 §4。 |
 | D2. 模型与事件流 | 支持 Context 的拉取式流（Next/Close），有界且非阻塞的公开事件队列。 | 仅使用 Channel 也符合 Go 习惯，但需要额外的错误/终止机制，并谨慎处理生产者取消。 |
 | D3. Session 所有权 | 按 Session 原子预占，以 Run ID 标识所有者；校验修订号后原子写入。 | 当多个引擎实例共享同一 Store 时，仅靠引擎进程内互斥锁无法保证正确性。 |
 | D4. 取消 | 适配器协作式取消；唯一终态，不承诺强制抢占或回滚。 | 强行分离任意卡住的工具可能过早释放资源，并允许外部副作用重叠。 |
@@ -24,7 +24,7 @@ flowchart TD
     A["AgentDefinition (host configuration)"] --> R["Run configuration snapshot"]
     S["Session (published history)"] --> R
     R --> X["Run transcript + steps + outcome"]
-    X -->|successful terminal commit only| S
+    X -->|atomic terminal publication by policy| S
     X --> E["Per-run event stream"]
     R --> M["Model request = instructions + history + current transcript"]
 ```
@@ -36,12 +36,20 @@ ID 契约：AgentID 和 SessionID 是宿主提供的非空、不透明标识符�
 ### Go 类型结构示例
 
 ```go
+type FailureHistoryPolicy uint8
+
+const (
+    FailureHistoryIsolate FailureHistoryPolicy = iota
+    FailureHistoryRetain
+)
+
 type AgentDefinition struct {
     ID string
     Instructions string
     ModelRef string
     AllowedTools []string
     DefaultLimits RunLimits
+    FailureHistoryPolicy FailureHistoryPolicy // Zero value isolates.
 }
 type RunLimits struct {
     MaxSteps int
@@ -53,6 +61,7 @@ type RunRequest struct {
     Agent AgentDefinition
     Input string
     Limits *RunLimits // Optional complete override, not a field merge.
+    FailureHistoryPolicy *FailureHistoryPolicy // Nil inherits Agent default.
 }
 type RunConfig struct {
     AgentID string
@@ -60,11 +69,19 @@ type RunConfig struct {
     ModelRef string
     Tools []ToolDefinition
     Limits RunLimits
+    FailureHistoryPolicy FailureHistoryPolicy // Resolved at Start.
 }
 type SessionSnapshot struct {
     ID, AgentID, ActiveRunID string
     Revision uint64
     History []Message
+    FailureNotices []RunFailureNotice
+}
+type RunFailureNotice struct {
+    RunID, AfterMessageID string
+    Status RunStatus // Failed or Cancelled.
+    Failure *RunError // Sanitized terminal reason.
+    IncompleteToolBatch bool // Effects may have occurred in omitted calls.
 }
 type RunSnapshot struct {
     ID, SessionID string
@@ -112,6 +129,8 @@ type ToolResult struct {
 
 跨越内核边界的所有可变切片、Map、字节缓冲区和指针均须复制，或明确记录独占所有权。公开快照是副本；外部修改不得改变存储状态。Start 时冻结已解析的允许工具定义和执行器引用；执行器仍是活跃运行时依赖，而非存储配置。共享适配器与外部资源的并发安全由宿主或适配器负责。在预占 Session 之前验证 ID 非空、MaxSteps/Timeout 为正数、InvocationTimeout 非负。不存在隐式的默认无限执行。
 
+FailureHistoryPolicy 由宿主配置：零值隔离失败历史；RunRequest 可覆盖 AgentDefinition 默认值（nil 继承，指向 Isolate 的非 nil 指针可显式覆盖 Retain）。预占 Session 前解析并校验枚举，未知值为 invalid_input。将已解析策略冻结于 RunConfig，在整个 Run 生命周期内不变。它只控制本次 Run 的终态历史发布，不改变已发布的旧历史、执行记录的保留或同一 Run 内的工具错误反馈。
+
 ## 3. 公开 API 与生命周期
 
 ```go
@@ -150,6 +169,7 @@ type Model interface {
 type ModelRequest struct {
     ModelRef string
     Messages []Message
+    FailureNotices []RunFailureNotice // Host-origin context, not dialogue.
     Tools []ToolDefinition
 }
 type ModelStream interface {
@@ -187,7 +207,7 @@ type UsageSummary struct {
 
 未知事件类型、重复调用 ID、未声明调用的 Delta、不一致的结束原因或在 completed 之前收到 EOF，均属于协议失败。tool_calls 结束原因要求至少一个调用；stop 则要求没有调用。截断或提供商内容过滤导致的终止必须报告为失败，不得冒充完整的成功回答。内核在 completed 时停止消费并关闭流；适配器不得再发出语义事件。非流式适配器可发出完整文本/调用后再发 completed，但不得伪造逐 Token 流式输出。
 
-从系统指令、已发布的 Session 历史及当前 Run 对话记录构建 ModelRequest。绝不执行参数片段；在 completed 后才校验拼接完整的调用。普通的非法 JSON 参数属于工具拒绝结果，与非法流式消息结构不同。
+从系统指令、已发布的 Session 历史及其类型化失败通知、当前 Run 对话记录构建 ModelRequest。FailureNotices 从已预占的 Session 快照复制；每条通知锚定在由 (RunID, AfterMessageID) 标识的保留消息之后，保持时间顺序。模型适配器必须将通知作为明确标注来源为内核的非特权运行时数据传递，而不是伪造 Assistant 回答、工具结果、真实用户发言或系统指令。提供商特定编码由适配器负责；若无法安全忠实地编码，则返回协议错误，不得静默丢弃通知或提升其权限。绝不执行参数片段；在 completed 后才校验拼接完整的调用。普通的非法 JSON 参数属于工具拒绝结果，与非法流式消息结构不同。
 
 Usage 各字段独立可选：nil 表示未知，零表示已知的零。校验计数非负；不得根据不完整的数据捏造 TotalTokens，也不得用零代替未知值。每次模型尝试（包括失败尝试）恰好增加一次 ModelInvocations。收到 completed 后，将每个已报告的数值累计一次，并增加其 ReportedInvocations。KnownSum 是已知小计，只有当 ReportedInvocations 等于 ModelInvocations 时才是精确总计。算术溢出时必须失败，不得回绕。提供商和流实现必须遵守 Context 取消，在取消时及时返回，并保证 Close 幂等且不因远端工作而阻塞。不得仅为掩盖忽略 Context 的适配器而无限制地创建 Goroutine。
 
@@ -208,7 +228,7 @@ type ToolExecutor interface {
 
 Registry 由宿主拥有；Start 时解析每个允许的名称，捕获对应的不可变定义及活跃执行器。在接受 Run 之前拒绝无效的 Registry 条目或配置（包括无效 Schema）。模型选择的名称若不在快照/允许列表中，则拒绝调用；不得隐式授予 Shell、网络或文件操作权限。#7 实际实现注册及 Schema 校验；#4 定义契约。在 #4/#7 实现之前提出并记录支持的 JSON Schema 方言与校验行为，不得静默宣称支持完整方言。至少正确校验对象参数、必填字段、基本类型、嵌套对象/数组以及 additionalProperties；不支持的 Schema 特性必须在注册时拒绝，而非忽略。根据 ADR，允许使用经过审查的成熟校验器。
 
-每次调用尝试均消耗一步，即使在调用工具之前被拒绝。Execute 前校验完整 JSON、Schema 和允许列表；仅有效调用可到达执行器。由引擎而不是执行器生成带关联标识的 ToolResult。普通工具错误和拒绝作为安全的结构化结果交给模型；取消、截止时间到期或不变量破坏则对 Run 构成致命错误。执行器必须遵守传入的 Context；取消不能撤销已发生的外部副作用。此版本不提供重试、并行工具执行或隐式回退。绝不自动重放有副作用的操作。
+每次调用尝试均消耗一步，即使在调用工具之前被拒绝。Execute 前校验完整 JSON、Schema 和允许列表；仅有效调用可到达执行器。由引擎而不是执行器生成带关联标识的 ToolResult。普通工具错误和拒绝作为安全的结构化结果交给模型；取消、截止时间到期或不变量破坏则对 Run 构成致命错误。如果执行可以继续，同一 Run 中的下一次模型请求始终包含已提交、已关联的工具错误结果，不受 FailureHistoryPolicy 影响。模型可决定修正参数、调用其他允许的工具或说明失败；这是消耗预算的新调用，不是内核自动重试。执行器必须遵守传入的 Context；取消不能撤销已发生的外部副作用。此版本不提供重试、并行工具执行或隐式回退。绝不自动重放有副作用的操作。
 
 ## 6. Store、Session 隔离与失败原子性
 
@@ -228,9 +248,20 @@ type RunCommit struct {
 
 BeginRun 是一个原子操作：Session 不存在时创建它，验证 AgentID 绑定关系，拒绝已被占用的 Session 或重复 RunID，记录 Created 状态的 Run（包含用户消息），以 RunID 预占 Session，并返回已分配修订号的快照。出错时不得发生部分修改。共享 Store 必须协调所有调用者，包括多个 Kernel 实例。不同 Session 可以并发执行。Session 修订号在预占、释放、历史发布时变化；Run 修订号在每次提交时变化。Start 使用返回的 Session 历史作为稳定的上下文前缀。v0.0.1 不提供公开的历史修改操作。
 
-CommitRun 检查身份、活跃预占权和预期 Run 修订号，复制传入的完整下一状态快照并递增 Run 修订号；终态提交还须原子释放预占权。在 Completed 时，在同一事务内将完整且经过验证的对话记录（从输入到最终 Assistant 回答）追加至 Session 历史。Failed/Cancelled 的终态提交不改变 Session 历史。出错时不得部分提交。完整快照是初期为了简单性作出的取舍，不是持久化存储格式或性能保证；#4 可以提出保持相同原子性的增量表示。
+CommitRun 检查身份、活跃预占权和预期 Run 修订号，复制传入的完整下一状态快照并递增 Run 修订号；终态提交还须原子释放预占权。在 Completed 时，无论策略为何，都在同一事务内将完整且经过验证的对话记录（从输入到最终 Assistant 回答）追加至 Session 历史。Failed/Cancelled 则在同一事务内应用下述已冻结策略。历史消息及通知、Run 终态和预占释放均须原子提交。出错时不得部分提交。完整快照是初期为了简单性作出的取舍，不是持久化存储格式或性能保证；#4 可以提出保持相同原子性的增量表示。
 
-**D1 需要批准：** 与部分发布的对话不同，失败或取消的 Run 不会改变模型可见的 Session 历史。暂存的对话记录、已完成的工具结果及已记录的 Step 仍可以通过 Run 快照查询。流式输出的部分文本不是已提交的 Message。这可从后续上下文中消除悬空工具调用，但不会消除外部副作用，也不保证用户能够在后续提示词中引用失败轮次。
+### 失败历史发布（D1）
+
+| 策略 | Failed / Cancelled 终态提交 |
+| --- | --- |
+| FailureHistoryIsolate（默认） | 不发布本次 Run 的任何消息或失败通知。之前的 Session 历史不变。 |
+| FailureHistoryRetain | 按顺序追加最长合法的已提交对话前缀及一条类型化 RunFailureNotice。 |
+
+Retain 保留已记录的用户输入及完整 Assistant 消息；Assistant 工具调用批次仅在每个调用都恰有一个完整、已关联的工具结果（成功或错误）时保留。如果批次不完整，则从发布前缀排除整个批次（Assistant 调用消息及其结果）和后续内容；不得伪造工具结果或重放调用。未提交的流式 Delta 永不进入历史。如果 Run 在模型响应前失败，则保留已记录的用户输入及终止通知。通知标识 Run、终态、安全的错误码/原因及最后一条保留消息的 ID；适用时标记被省略的不完整工具批次。缺失原因使用安全的终态/错误码表示，不捏造细节。如果省略了不完整批次，通知须提醒其中调用可能已经产生外部副作用，不得假定可以安全重复执行。v0.0.1 不引入 LLM 生成摘要、可配置筛选器或策略插件。
+
+引擎根据已提交对话记录及已解析策略确定合法发布内容；Store CommitRun 保证终态原子发布契约，校验辅助函数的具体分工由 #4/#5/#9 确定。不得修改旧历史条目、注入部分消息或将通知视为指令。后续 Run 即使自身策略为 Isolate，也通过 ModelRequest 接收已发布通知；该策略只控制自身未来的发布。
+
+执行记录保留与策略独立：已记录的对话、已完成工具结果及 Step 仍可通过 Run 快照查询。两种策略均不回滚外部副作用。如下所述，存储失败在任一策略下都可能阻止发布。维护者已接受 D1 可配置策略方向；具体契约仍属于待审查提案。
 
 Store 错误属于致命错误，不是普通工具结果。如果终态提交本身失败，句柄仍以 Failed/storage_error 结束，且没有权威最终输出；GetRun 可能显示最后一次成功存储的非终态快照。使用新的、有界的清理 Context（而不是已经取消的 Run Context）尝试调用 AbortRun。AbortRun 幂等，检查所有者，仅释放该 Run 的预占权，不发布历史，不删除已记录的证据。如果清理失败，报告错误并让 Session 保持不可用，直到宿主介入，而不是冒险允许两个写入者。这是对正常终态提交/终态事件不变量以及之前无条件释放表述的明确例外；接受提案后必须反映到规范中。Store 实现必须提供确定性的全有或全无错误语义；结果不确定的分布式提交不在范围内。
 
@@ -318,6 +349,6 @@ type RunError struct {
 - [ ] 维护者在实现之前接受 D1～D6 或要求修改。
 - [ ] #4 将已接受的提案同步至 spec.md 和中文译本，不存在互相冲突的权威规范。在代码/GoDoc 中记录确切的已批准 Go 签名。
 - [ ] 契约测试覆盖 ID/关联关系、不包含活跃对象的序列化、枚举/角色不变量、可选 Usage（包括零），以及存在辅助代码处的修改隔离。
-- [ ] 下游测试覆盖原子 Session 准入和终态发布、失败/取消历史隔离、存储失败清理、提供商完成之前的真实增量 Delta、多调用顺序、非法流、校验拒绝、溢出/关闭、截止时间/取消竞态及重复 Wait。尽可能使用确定性同步屏障，而非依赖时间的 Sleep。
+- [ ] 下游测试覆盖原子 Session 准入和终态发布、默认失败/取消历史隔离、可选合法前缀保留及通知编码、策略继承/覆盖/冻结及未知值拒绝、两种策略下同一 Run 的错误反馈、中断工具批次排除、失败历史原子发布及存储失败清理、提供商完成之前的真实增量 Delta、多调用顺序、非法流、校验拒绝、溢出/关闭、截止时间/取消竞态及重复 Wait。尽可能使用确定性同步屏障，而非依赖时间的 Sleep。
 - [ ] 在本地运行 gofmt、go vet、go test、go test -race 和 go build，记录实际 Go 版本/结果；不使用 GitHub Actions。
 - [ ] 本提案不规定源码布局，不扩大 v0.0.1 范围。此设计 PR 不关闭 #4。
