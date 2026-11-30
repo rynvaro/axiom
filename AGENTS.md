@@ -15,14 +15,23 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 - Treat models and tools as untrusted. Validate complete tool calls; reject unregistered/disallowed tools. Do not grant implicit execution authority or log secrets.
 - Respect terminal state, bounded execution, cancellation, session isolation and event semantics. Do not claim persistence, replay or exactly-once execution without explicit implementation and tests.
 
+## Coding conventions
+
+- Use English for source-code identifiers, comments, GoDoc, developer-facing error messages and log messages. Preserve user-supplied content, localized product content and protocol-defined literals where required.
+- Document exported packages, types, functions and methods using idiomatic Go documentation comments; begin declaration comments with the declared name where appropriate.
+- Explain intent, invariants, concurrency constraints and non-obvious behavior instead of restating code.
+- Use English by default for commit messages, issues and pull requests. English documentation is canonical; maintain Simplified Chinese translations where applicable.
+- Follow idiomatic Go conventions and format code with gofmt.
+- Run the required local verification checks in ADR 0001 before requesting review; report actual results. GitHub Actions is not part of the project workflow. Do not add GitHub Actions workflows without a new maintainer decision.
+
 ## Implementation workflow (after approval)
 
-1. Work on one scoped issue. Check its dependencies and claim it before starting. Create a separate branch (or worktree), identify affected contracts and expected behavior. Never push implementation directly to main without maintainer authorization.
+1. Work on one scoped issue. Check its dependencies and claim it before starting. Create a separate branch (or worktree), identify affected contracts and expected behavior. All changes must go through a pull request after this policy is adopted; do not push directly to main.
 2. If a public contract or architecture boundary changes, propose the design update before implementing it.
 3. Write deterministic tests with fake model/tool dependencies; no API keys or live network required for unit tests.
 4. Make the smallest coherent change. Run the required Go verification commands in the engineering decision once the project is initialized.
 5. Update documentation and Chinese translation for changed behavior. Mark planned versus implemented features accurately.
-6. Open a PR referencing the issue (use `Closes #N` only when the PR fully resolves it); summarize changes, tests actually run, limitations and compatibility impact. Do not self-merge without maintainer authorization, merge unrelated changes or silently expand scope.
+6. Open a PR referencing the issue (use `Closes #N` only when the PR fully resolves it); summarize changes, tests actually run, limitations and compatibility impact. Do not self-merge without maintainer authorization, merge unrelated changes or silently expand scope. The maintainer reviews the PR and local verification evidence before merging.
 
 ## Review checklist
 

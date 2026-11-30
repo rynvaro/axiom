@@ -10,14 +10,18 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 For a bug or small change, open or claim an issue with reproducible behavior and a bounded scope. For a new public contract or architectural change, open a design discussion first, propose alternatives and obtain maintainer agreement before implementation. Keep business-specific features and concrete integrations outside the kernel.
 
+## Coding conventions
+
+Follow the coding conventions in [AGENTS.md](AGENTS.md). Use English for identifiers, comments, GoDoc, developer-facing errors/logs, and by default for commits, issues and PRs. Use idiomatic Go documentation and gofmt.
+
 ## Workflow
 
 1. Pick an unclaimed, unblocked issue. Comment that you intend to work on it and wait for coordination when ownership is unclear. The maintainer can assign it.
 2. Fork if you do not have write access, or create a feature branch from the latest main (e.g. `feat/issue-12-event-stream`). Use a separate worktree when multiple agents share one local checkout.
 3. Implement only the agreed scope. Write deterministic tests and update documentation when behavior changes. Do not introduce network-dependent unit tests, API keys or production credentials.
-4. Run the repository's formatter, linter and tests once they exist. Report actual commands and results; explicitly state anything not run.
+4. Run the required local checks in ADR 0001 once code exists. Report actual commands, Go versions and results; explicitly state anything not run. GitHub Actions is not required; do not add its workflows.
 5. Open a PR against main. Link the issue; use `Closes #N` only if the entire issue is resolved. Summarize design decisions, compatibility, test evidence and limitations. Request review.
-6. Address review feedback in the same PR. The maintainer decides whether to merge after review and applicable CI checks. Do not self-merge or push implementation directly to main unless explicitly authorized.
+6. Address review feedback in the same PR. The maintainer decides whether to merge after review and local verification evidence. All changes must go through a PR; do not push directly to main. Do not self-merge without maintainer authorization.
 
 When parallel work touches the same contract, coordinate through the issue and land the shared contract first. Do not rely on a chat transcript as the sole source of a design decision.
 
