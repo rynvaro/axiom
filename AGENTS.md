@@ -1,10 +1,10 @@
 # Axiom contributor instructions
 
-These rules apply to humans and coding agents throughout this repository. English is canonical; keep Chinese translations consistent.
+These rules apply to humans and coding agents throughout this repository. English is canonical; maintain complete and semantically equivalent Simplified Chinese translations of bilingual project documentation.
 
 ## Before changing anything
 
-Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. The project is currently documentation-only. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout is deliberately undecided; propose only the minimum layout needed in #3 and review public package boundaries in #4. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
+Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout is deliberately undecided; propose only the minimum layout needed in #3 and review public package boundaries in #4. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
 
 ## Architectural rules
 
@@ -24,13 +24,21 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 - Follow idiomatic Go conventions and format code with gofmt.
 - Run the required local verification checks in ADR 0001 before requesting review; report actual results. GitHub Actions is not part of the project workflow. Do not add GitHub Actions workflows without a new maintainer decision.
 
+## Bilingual documentation
+
+- English is the canonical version; in case of ambiguity, refer to English. The Simplified Chinese version must be a complete translation, not an abridged review summary.
+- For paired documentation, preserve section structure, technical details, decisions and trade-offs, requirements, examples, code blocks and interface signatures, diagrams and acceptance criteria. Translate prose and diagram labels as appropriate; do not change technical meaning or omit edge cases. Shared diagrams and identical code blocks may be reused.
+- Update both language versions in the same PR whenever their corresponding content changes. Keep cross-language links accurate. Do not silently omit information.
+- If a translation must temporarily lag, mark it explicitly in the affected document, identify the missing sections or source revision, and record the exception for maintainer review. Complete the translation before merge unless the maintainer explicitly approves the exception.
+- Check section correspondence, technical meaning and code/example parity during review.
+
 ## Implementation workflow (after approval)
 
 1. Work on one scoped issue. Check its dependencies and claim it before starting. Create a separate branch (or worktree), identify affected contracts and expected behavior. All changes must go through a pull request after this policy is adopted; do not push directly to main.
 2. If a public contract or architecture boundary changes, propose the design update before implementing it.
 3. Write deterministic tests with fake model/tool dependencies; no API keys or live network required for unit tests.
 4. Make the smallest coherent change. Run the required Go verification commands in the engineering decision once the project is initialized.
-5. Update documentation and Chinese translation for changed behavior. Mark planned versus implemented features accurately.
+5. Update both documentation languages for changed behavior according to the bilingual documentation rules. Mark planned versus implemented features accurately.
 6. Open a PR referencing the issue (use `Closes #N` only when the PR fully resolves it); summarize changes, tests actually run, limitations and compatibility impact. Do not self-merge without maintainer authorization, merge unrelated changes or silently expand scope. The maintainer reviews the PR and local verification evidence before merging.
 
 ## Review checklist
