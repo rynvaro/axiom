@@ -23,3 +23,5 @@ Describe material AI assistance if applicable; confirm you have the right to sub
 - [ ] I added or updated relevant tests and documentation.
 - [ ] I recorded actual verification results and did not include secrets.
 - [ ] I preserved applicable third-party license and attribution notices.
+
+- [ ] Paired English/Chinese documentation is complete and semantically aligned, or any translation lag is explicitly documented for maintainer approval (if applicable).

@@ -14,6 +14,10 @@ For a bug or small change, open or claim an issue with reproducible behavior and
 
 Follow the coding conventions in [AGENTS.md](AGENTS.md). Use English for identifiers, comments, GoDoc, developer-facing errors/logs, and by default for commits, issues and PRs. Use idiomatic Go documentation and gofmt.
 
+## Bilingual documentation
+
+For paired English and Simplified Chinese documents, follow [the bilingual documentation rules in AGENTS.md](AGENTS.md#bilingual-documentation). English is canonical, but Chinese must be a complete, semantically equivalent translation, including technical details, code, diagrams, decisions and acceptance criteria. Update both versions in the same PR. Explicitly identify translation lag and obtain maintainer approval for any exception before merge.
+
 ## Workflow
 
 1. Pick an unclaimed, unblocked issue. Comment that you intend to work on it and wait for coordination when ownership is unclear. The maintainer can assign it.
