@@ -64,7 +64,7 @@ The kernel is implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/
 
 ### Layout
 
-The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant), `event` (the Run event stream: Stream/Event/Type, stream sentinels), and the root `axiom` package (the RunHandle interface; the Kernel engine follows in issue #9). Adapters depend on these contracts; the kernel never imports adapter packages. Do not add speculative packages.
+The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope; `store.TerminalHistory` is the shared terminal-publication rule, and `store/memory` is the in-memory adapter), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant), `event` (the Run event stream: Stream/Event/Type, stream sentinels), and the root `axiom` package (the RunHandle interface; the Kernel engine follows in issue #9). Adapters depend on these contracts; the kernel never imports adapter packages. Do not add speculative packages.
 
 ### Local verification
 

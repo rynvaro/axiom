@@ -44,7 +44,13 @@ type Store interface {
 	// BeginRun is one atomic operation: create the Session if absent,
 	// verify the AgentID binding, reject an occupied Session or a
 	// duplicate RunID within the same Session, record the Created Run (including the user
-	// message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. A shared Store
+	// message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. The initial
+	// snapshot must be a Created Run with a valid Run Ref, a Config
+	// AgentID, a known failure-history policy, positive MaxSteps and
+	// Timeout with a non-negative InvocationTimeout, no Steps, no
+	// terminal Failure, and a transcript starting with the user message;
+	// every transcript message must belong to this Run and pass
+	// Message.Validate. A shared Store
 	// must coordinate all callers, including multiple engine instances.
 	// Different Sessions may execute concurrently. The Store deep-copies
 	// initial before retaining it and never mutates it; the caller may
@@ -52,8 +58,9 @@ type Store interface {
 	BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error)
 	// CommitRun applies one revision-checked atomic commit and returns
 	// the stored Run snapshot afterwards. It checks identity, the
-	// active reservation, and the expected Run revision; a mismatch
-	// rejects the commit with a storage error. It deep-copies the supplied
+	// active reservation, the expected Run revision, and that the
+	// committed RunConfig equals the frozen one recorded at admission;
+	// a mismatch rejects the commit with a storage error. It deep-copies the supplied
 	// complete next snapshot before retaining it, never mutates the
 	// caller's snapshot, and increments the Run revision; the caller may
 	// reuse its original after the call. A terminal commit also releases

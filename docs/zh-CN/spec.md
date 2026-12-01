@@ -49,7 +49,7 @@ store.Store.AbortRun(context, RunRef)
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
-BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。Store 在保留初始快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；在保留前深拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝，并在保留输入快照前深拷贝，绝不改调用方的输入。
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。初始快照必须是 Created 状态的 Run，带有效 Run Ref、Config AgentID、已知的失败历史策略、正数的 MaxSteps 与 Timeout、非负的 InvocationTimeout、无 Steps、无终态 Failure，记录以用户消息开头。Store 在保留初始快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的。CommitRun 检查身份、活跃独占权、期望的 Run 修订号，以及提交的 RunConfig 与入场时冻结的是否一致；在保留前深拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝，并在保留输入快照前深拷贝，绝不改调用方的输入。
 
 ## 3. 状态与阶段
 

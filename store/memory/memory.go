@@ -1,0 +1,434 @@
+// Package memory is the in-memory implementation of store.Store: the
+// v0.0.1 store for tests, the engine, and the minimal example. Durable
+// storage, cross-process locking, eviction, and checkpoints are out of
+// scope.
+//
+// A Store keeps one entry per Session. Each entry holds its own Runs,
+// its Session snapshot, and its own lock, so operations on different
+// Sessions never block each other; the index lock protects
+// lookup/creation only and is never held while waiting for a Session
+// lock. Stored snapshots are internally immutable: they are replaced,
+// never mutated, including nested slices, byte buffers, and pointers.
+// The Store deep-copies input snapshots before retaining them and
+// returns deep copies, so a caller can never corrupt stored state
+// through a snapshot it holds, and a later write can never change a
+// snapshot already handed out.
+//
+// Unbounded retention is explicit: the Store keeps every admitted Run
+// and every published message for the lifetime of the process. There
+// is no eviction.
+package memory
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"time"
+
+	"github.com/rynvaro/axiom/domain"
+	"github.com/rynvaro/axiom/store"
+)
+
+// New returns an in-memory store.Store.
+func New() store.Store {
+	return &Store{sessions: make(map[string]*sessionEntry)}
+}
+
+// Store is the in-memory implementation of store.Store.
+//
+// Concurrency: the index lock (mu) protects the sessions map only. An
+// operation resolves its Session entry under mu, releases mu, and then
+// takes that entry's lock; it never holds mu while waiting for an entry
+// lock. Entry locks are FIFO and their acquisition honors ctx, so a
+// cancelled caller waiting for a busy Session returns promptly without
+// mutating anything. All state changes for one Session happen under
+// that Session's lock, which is the linearization point of each
+// operation: BeginRun admits, CommitRun applies, and AbortRun releases,
+// each atomically. Copying and validation happen outside the entry lock
+// where safe; cancellation, identity, reservation, and revision are
+// rechecked at the mutation boundary, after the lock is acquired.
+type Store struct {
+	mu       sync.Mutex
+	sessions map[string]*sessionEntry
+}
+
+// sessionEntry is one Session aggregate: its stored Session snapshot,
+// its stored Runs by RunID, and its lock. A stored snapshot is never
+// mutated in place; BeginRun, CommitRun, and AbortRun replace the
+// session field with a new snapshot value, and replace the Run value
+// in runs on commit. Entry references stay valid for the lifetime of
+// the Store: there is no deletion or eviction, and an entry reaches the
+// index only after its first Run is admitted, so a published entry
+// always holds a Run.
+type sessionEntry struct {
+	id      string
+	lock    *seqLock
+	session domain.SessionSnapshot
+	runs    map[string]domain.RunSnapshot
+}
+
+func newSessionEntry(id string) *sessionEntry {
+	return &sessionEntry{id: id, lock: newSeqLock(), runs: make(map[string]domain.RunSnapshot)}
+}
+
+// seqLock is a FIFO mutual-exclusion lock whose acquisition honors ctx.
+// It has no read mode: loads take the same lock, capture the stored
+// snapshot value, and deep-copy outside the lock, which is safe because
+// stored snapshots are never mutated in place.
+type seqLock struct {
+	ch chan struct{}
+}
+
+func newSeqLock() *seqLock { return &seqLock{ch: make(chan struct{}, 1)} }
+
+func (l *seqLock) lock(ctx context.Context) error {
+	select {
+	case l.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *seqLock) unlock() { <-l.ch }
+
+// BeginRun reserves a Session for a new Run and records the initial
+// Run snapshot. It creates the Session if absent, verifies the AgentID
+// binding, rejects an occupied Session with session_busy and a
+// duplicate RunID within the same Session with invalid_input, records
+// the Created Run, and returns snapshots with the Run revision assigned
+// to 1 and CreatedAt set to the reservation time. The supplied revision
+// is ignored. The initial snapshot must be a Created Run with a valid
+// Run Ref, a Config AgentID, a known failure-history policy, positive
+// MaxSteps and Timeout with a non-negative InvocationTimeout, no Steps,
+// no terminal Failure, and a transcript starting with the user message;
+// every transcript message must belong to this Run and pass
+// Message.Validate. No partial mutations on error, and a failed
+// admission leaves no empty Session behind: a new entry is prepared
+// privately and published into the index only after its first Run is
+// admitted, so an entry that reaches the index always holds a Run.
+func (s *Store) BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+	}
+	if err := validateInitial(initial); err != nil {
+		return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+	}
+	// Deep-copy outside the lock: the Store never retains an alias to
+	// caller input, and never mutates it.
+	initial = initial.Clone()
+	for {
+		entry := s.getEntry(initial.Ref.SessionID)
+		if entry != nil {
+			if err := entry.lock.lock(ctx); err != nil {
+				return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+			}
+			if err := ctx.Err(); err != nil {
+				entry.lock.unlock()
+				return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+			}
+			session, run, err := s.admit(entry, initial)
+			entry.lock.unlock()
+			return session, run, err
+		}
+		// No entry yet: prepare a fresh one privately, admit the Run
+		// into it, and publish it atomically. If another caller wins
+		// creation meanwhile, discard this entry and use theirs.
+		fresh := newSessionEntry(initial.Ref.SessionID)
+		if err := fresh.lock.lock(ctx); err != nil {
+			return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+		}
+		session, run, err := s.admit(fresh, initial)
+		if err != nil {
+			fresh.lock.unlock()
+			return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
+		}
+		s.mu.Lock()
+		if _, ok := s.sessions[initial.Ref.SessionID]; ok {
+			s.mu.Unlock()
+			fresh.lock.unlock()
+			continue
+		}
+		s.sessions[initial.Ref.SessionID] = fresh
+		s.mu.Unlock()
+		fresh.lock.unlock()
+		return session, run, nil
+	}
+}
+
+// validateInitial checks an initial Run snapshot for admission. It is
+// pure and runs outside any lock.
+func validateInitial(initial domain.RunSnapshot) error {
+	if initial.Ref.SessionID == "" || initial.Ref.RunID == "" {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a Run Ref"}
+	}
+	if initial.Config.AgentID == "" {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a Config AgentID"}
+	}
+	if initial.Status != domain.RunStatusCreated {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a Created Run"}
+	}
+	if !initial.Config.FailureHistoryPolicy.Valid() {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a known failure history policy"}
+	}
+	if initial.Config.Limits.MaxSteps <= 0 || initial.Config.Limits.Timeout <= 0 || initial.Config.Limits.InvocationTimeout < 0 {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires positive MaxSteps and Timeout and a non-negative InvocationTimeout"}
+	}
+	if len(initial.Steps) != 0 {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a Run with no Steps"}
+	}
+	if initial.Failure != nil {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a Run with no terminal Failure"}
+	}
+	if len(initial.Transcript) == 0 || initial.Transcript[0].Role != domain.MessageRoleUser {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun requires a transcript starting with the user message"}
+	}
+	for _, msg := range initial.Transcript {
+		if msg.RunID != initial.Ref.RunID {
+			return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun transcript message belongs to another Run"}
+		}
+		if err := msg.Validate(); err != nil {
+			return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: BeginRun transcript message is invalid: " + err.Error()}
+		}
+	}
+	return nil
+}
+
+// admit records a validated initial Run in its Session entry. The
+// caller must hold the entry lock. It validates the AgentID binding,
+// the active reservation, and the RunID uniqueness, then mutates; on
+// error it mutates nothing.
+func (s *Store) admit(entry *sessionEntry, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error) {
+	if entry.session.AgentID != "" && entry.session.AgentID != initial.Config.AgentID {
+		return domain.SessionSnapshot{}, domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: Session AgentID binding mismatch"}
+	}
+	if entry.session.ActiveRunID != "" {
+		return domain.SessionSnapshot{}, domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorSessionBusy, Message: "store: Session already has an active Run"}
+	}
+	if _, exists := entry.runs[initial.Ref.RunID]; exists {
+		return domain.SessionSnapshot{}, domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: duplicate RunID within the Session"}
+	}
+	run := initial
+	run.Revision = 1
+	run.CreatedAt = time.Now().UTC()
+	session := entry.session
+	session.ID = initial.Ref.SessionID
+	session.AgentID = initial.Config.AgentID
+	session.ActiveRunID = initial.Ref.RunID
+	entry.session = session
+	entry.runs[initial.Ref.RunID] = run
+	return session.Clone(), run.Clone(), nil
+}
+
+// CommitRun applies one revision-checked atomic commit and returns the
+// stored Run snapshot afterwards. It checks identity, the active
+// reservation, the expected Run revision, and that the committed
+// RunConfig equals the frozen one recorded at admission; a mismatch
+// rejects the commit with a storage error, as does a commit to an
+// already terminal Run or a Run without an active reservation. It
+// deep-copies the supplied complete next snapshot and increments the
+// Run revision; a terminal commit also publishes history and releases
+// the reservation atomically, using store.TerminalHistory for the
+// publication rules. No partial commits on error. The Store does not
+// validate the engine's lifecycle transitions; that is the engine's
+// job.
+func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.RunSnapshot{}, err
+	}
+	if change.Next.Ref.SessionID == "" || change.Next.Ref.RunID == "" {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: CommitRun requires a Run Ref"}
+	}
+	if !change.Next.Status.Valid() {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: CommitRun requires a known Run status"}
+	}
+	// Deep-copy outside the lock: the Store never retains an alias to
+	// caller input, and never mutates it.
+	next := change.Next.Clone()
+	entry := s.getEntry(change.Next.Ref.SessionID)
+	if entry == nil {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
+	}
+	if err := entry.lock.lock(ctx); err != nil {
+		return domain.RunSnapshot{}, err
+	}
+	defer entry.lock.unlock()
+	if err := ctx.Err(); err != nil {
+		return domain.RunSnapshot{}, err
+	}
+	return s.commit(entry, change.ExpectedRunRevision, next)
+}
+
+// commit applies a copied next snapshot to its Session entry. The
+// caller must hold the entry lock. It rechecks identity, reservation,
+// revision, and the frozen RunConfig at the mutation boundary, then
+// mutates; on error it mutates nothing.
+func (s *Store) commit(entry *sessionEntry, expected uint64, next domain.RunSnapshot) (domain.RunSnapshot, error) {
+	stored, exists := entry.runs[next.Ref.RunID]
+	if !exists {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Run not found"}
+	}
+	if stored.Status.IsTerminal() {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: Run is already terminal"}
+	}
+	if entry.session.ActiveRunID != next.Ref.RunID {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: no active reservation for this Run"}
+	}
+	if expected != stored.Revision {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: Run revision mismatch"}
+	}
+	if !configsEqual(next.Config, stored.Config) {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: RunConfig is frozen and must not change"}
+	}
+	committed := next
+	committed.Revision = stored.Revision + 1
+	if committed.Status.IsTerminal() {
+		messages, notice, err := store.TerminalHistory(committed)
+		if err != nil {
+			return domain.RunSnapshot{}, err
+		}
+		session := entry.session
+		session.History = appendPublished(session.History, messages)
+		if notice != nil {
+			session.FailureNotices = appendNotice(session.FailureNotices, *notice)
+		}
+		session.ActiveRunID = ""
+		entry.session = session
+	}
+	entry.runs[next.Ref.RunID] = committed
+	return committed.Clone(), nil
+}
+
+// configsEqual reports whether two RunConfigs are the same frozen
+// configuration. Tool schemas compare by bytes, so nil and empty
+// schemas are equal; field order in Tools matters.
+func configsEqual(a, b domain.RunConfig) bool {
+	if a.AgentID != b.AgentID || a.Instructions != b.Instructions || a.ModelRef != b.ModelRef || a.Limits != b.Limits || a.FailureHistoryPolicy != b.FailureHistoryPolicy {
+		return false
+	}
+	if len(a.Tools) != len(b.Tools) {
+		return false
+	}
+	for i := range a.Tools {
+		if a.Tools[i].Name != b.Tools[i].Name || a.Tools[i].Description != b.Tools[i].Description || !bytes.Equal(a.Tools[i].InputSchema, b.Tools[i].InputSchema) {
+			return false
+		}
+	}
+	return true
+}
+
+// appendPublished returns a new history with the published messages
+// appended, without mutating the stored history's backing array.
+func appendPublished(history []domain.Message, published []domain.Message) []domain.Message {
+	if len(published) == 0 {
+		return history
+	}
+	next := make([]domain.Message, 0, len(history)+len(published))
+	next = append(next, history...)
+	next = append(next, published...)
+	return next
+}
+
+// appendNotice returns a new notice list with the notice appended,
+// without mutating the stored list's backing array.
+func appendNotice(notices []domain.RunFailureNotice, notice domain.RunFailureNotice) []domain.RunFailureNotice {
+	next := make([]domain.RunFailureNotice, 0, len(notices)+1)
+	next = append(next, notices...)
+	next = append(next, notice)
+	return next
+}
+
+// LoadRun returns a copy of the stored snapshot of a Run.
+func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.RunSnapshot{}, err
+	}
+	if ref.SessionID == "" || ref.RunID == "" {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: LoadRun requires a Run Ref"}
+	}
+	entry := s.getEntry(ref.SessionID)
+	if entry == nil {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
+	}
+	if err := entry.lock.lock(ctx); err != nil {
+		return domain.RunSnapshot{}, err
+	}
+	stored, exists := entry.runs[ref.RunID]
+	entry.lock.unlock()
+	if !exists {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Run not found"}
+	}
+	// The stored snapshot is never mutated in place, so deep-copying
+	// outside the lock is safe.
+	return stored.Clone(), nil
+}
+
+// LoadSession returns a copy of the stored snapshot of a Session.
+func (s *Store) LoadSession(ctx context.Context, sessionID string) (domain.SessionSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.SessionSnapshot{}, err
+	}
+	if sessionID == "" {
+		return domain.SessionSnapshot{}, &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: LoadSession requires a Session ID"}
+	}
+	entry := s.getEntry(sessionID)
+	if entry == nil {
+		return domain.SessionSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
+	}
+	if err := entry.lock.lock(ctx); err != nil {
+		return domain.SessionSnapshot{}, err
+	}
+	stored := entry.session
+	entry.lock.unlock()
+	// The stored snapshot is never mutated in place, so deep-copying
+	// outside the lock is safe.
+	return stored.Clone(), nil
+}
+
+// AbortRun releases the Session reservation of a Run without a
+// terminal commit, for example when the engine cannot commit the
+// terminal state. It must not invent a terminal outcome. AbortRun is
+// idempotent: a second call after the reservation is already released
+// succeeds with no effect. It is owner-checked: if the Session
+// reservation belongs to another Run, it fails with a storage error.
+// It never publishes history and does not delete recorded evidence:
+// the Run keeps its last committed state.
+func (s *Store) AbortRun(ctx context.Context, ref domain.RunRef) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ref.SessionID == "" || ref.RunID == "" {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: AbortRun requires a Run Ref"}
+	}
+	entry := s.getEntry(ref.SessionID)
+	if entry == nil {
+		return &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
+	}
+	if err := entry.lock.lock(ctx); err != nil {
+		return err
+	}
+	defer entry.lock.unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, exists := entry.runs[ref.RunID]; !exists {
+		return &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Run not found"}
+	}
+	if entry.session.ActiveRunID != "" && entry.session.ActiveRunID != ref.RunID {
+		return &domain.RunError{Code: domain.ErrorStorage, Message: "store: Session reservation owned by another Run"}
+	}
+	if entry.session.ActiveRunID == ref.RunID {
+		session := entry.session
+		session.ActiveRunID = ""
+		entry.session = session
+	}
+	return nil
+}
+
+// getEntry returns the Session entry for a Session ID, or nil when
+// there is none. It holds the index lock only for the lookup.
+func (s *Store) getEntry(sessionID string) *sessionEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[sessionID]
+}

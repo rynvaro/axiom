@@ -6,6 +6,8 @@
 
 **Superseded in part by [Proposal 0002](0002-package-architecture.md) (package architecture and public API organization, accepted by the maintainer decision in Issue #15; PR #16 merged the proposal document):** the single root package layout and the RunID-based identity fields are replaced by the `domain`, `store`, `model`, `tool`, and `event` packages and the RunRef field mapping. The core contract decisions D1–D6 stand; the exact approved Go signatures now live in those packages and their GoDoc, not only in the root package.
 
+**Addendum (issue #5, PR #14):** the Store design is refined by the maintainer-approved production-oriented redesign: `RunRef{SessionID, RunID}` is the complete Run identity; the Session is the aggregate and atomic transaction boundary, with per-Session locks and no global Run index; published snapshots are internally immutable; `store.TerminalHistory` is the shared pure terminal-publication rule; a committed RunConfig must equal the frozen one recorded at admission. The in-memory implementation lives in `store/memory`. The core contract decisions D1–D6 stand.
+
 ## 1. Scope and decision summary
 
 Define the shared contracts required by #5 (store), #6 (model), #7 (tools), #8 (events/controls) and #9 (engine). Do not implement these subsystems in #4. No provider SDK, HTTP/SSE, MCP, RAG, durable recovery, approvals, scheduler, multi-agent protocol or new production dependency. The maintainer has intentionally left package/directory layout open.

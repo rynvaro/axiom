@@ -17,7 +17,7 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 
 ## v0.0.1 — minimal runnable kernel
 
-- [ ] Domain types and in-memory store with session isolation.
+- [x] Domain types and in-memory store with session isolation.
 - [ ] State machine, lifecycle and finite execution limits.
 - [ ] Normalized model stream and deterministic fake model.
 - [ ] Tool registry, validation, serial execution and result correlation.
