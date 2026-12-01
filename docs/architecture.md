@@ -29,6 +29,8 @@ The right column is not a promise to implement those features in Axiom. A generi
 
 Arrows indicate external source dependencies; boxes inside the kernel show logical components. Concrete adapters implement kernel-owned contracts. The outer composition root injects dependencies; the kernel must not import adapter packages. Keep internals private unless a real consumer needs a public contract. Do not require dynamic plugin loading or a dependency injection framework.
 
+The Go packages are `domain` (shared execution vocabulary; standard library only), `store`, `model`, `tool`, and `event` (the port interfaces), plus the root `axiom` package (the RunHandle interface; the Kernel engine follows in issue #9). See [proposal 0002](proposals/0002-package-architecture.md).
+
 ## 3. Domain model
 
 ![Domain model](assets/diagrams/domain-model.svg)

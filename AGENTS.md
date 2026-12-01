@@ -4,7 +4,7 @@ These rules apply to humans and coding agents throughout this repository. Englis
 
 ## Before changing anything
 
-Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout is deliberately undecided; propose only the minimum layout needed in #3 and review public package boundaries in #4. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
+Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout follows the accepted proposal 0002 (docs/proposals/0002-package-architecture.md): domain, store, model, tool, event, and the root axiom package. Review public package boundaries before changing them. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
 
 ## Architectural rules
 
@@ -45,6 +45,7 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 - Does this belong inside the kernel?
 - Does it preserve dependency direction and state invariants?
+- Do package imports follow the standing rules (domain imports only the standard library; the kernel never imports adapters)?
 - Are cancellation, failures, limits and streaming edge cases tested?
 - Are secrets protected and side effects explicit?
 - Are docs, examples and actual behavior consistent?

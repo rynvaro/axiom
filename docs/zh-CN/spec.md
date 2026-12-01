@@ -2,20 +2,20 @@
 
 [English](../spec.md) · [架构](architecture.md)
 
-**状态：** v0.0.1 语言无关行为规范，已与被接受的核心契约设计提案（[提案 0001](proposals/0001-core-contracts.md)，PR #12 接受、Issue #4 实现）对齐。接口名称为示意，尚非稳定 API。MUST 表示不变量，SHOULD 表示建议。实现前需维护者审阅。
+**状态：** v0.0.1 语言无关行为规范，已与被接受的核心契约设计提案（[提案 0001](proposals/0001-core-contracts.md)，PR #12 接受、Issue #4 实现）对齐。包边界与 RunRef 身份映射遵循[提案 0002](proposals/0002-package-architecture.md)（维护者决定记录于 [Issue #15](https://github.com/rynvaro/axiom/issues/15#issuecomment-7314903248)，PR #16 合并的是提案文档）。接口名称为示意，尚非稳定 API。MUST 表示不变量，SHOULD 表示建议。实现前需维护者审阅。
 
 ## 1. 数据与所有权
 
 | 实体 | 最小字段/职责 |
 | --- | --- |
 | AgentDefinition | ID、指令、模型引用、允许的工具、默认限制 |
-| Session | ID、Agent 引用、有序已提交消息、修订号 |
-| Run | ID、Session ID、配置快照、状态、阶段、步数、Usage、时间、结果 |
+| Session | ID、Agent 引用、有序已提交消息 |
+| Run | Ref（Session ID + Run ID）、配置快照、状态、阶段、步数、Usage、时间、结果 |
 | Step | ID、Run ID、序号、类型（模型/工具）、状态、尝试次数（初始 1）、耗时和结果/错误 |
 | Message | ID、角色、类型化内容、可选工具调用或结果关联 |
 | ToolCall | 调用 ID、注册工具名、完整 JSON 参数 |
 | ToolResult | 调用 ID、成功/错误状态、结果内容 |
-| Event | 规范版本、Run ID、序列号、类型、时间、可选 Step/Message/Call ID、载荷 |
+| Event | 规范版本、RunRef、序列号、类型、时间、可选 Step/Message/Call ID、载荷 |
 | FailureHistoryPolicy | 失败历史发布策略：默认隔离 / 可选保留 |
 | RunFailureNotice | 保留策略下失败 Run 的类型化终态通知 |
 
@@ -23,30 +23,33 @@ ID 在其声明范围内唯一。启动时快照指令、工具定义、限制�
 
 Session 拥有已提交消息，Run 拥有执行进度和结果。同一 Session 最多一个活跃 Run，冲突返回 busy；不同 Session 可独立执行。不得隐式共享可变运行状态。
 
+跨越公开边界的可变数据值是独立拥有的深拷贝：双方不得共享可变别名。引擎绝不能把冻结的 RunConfig 或已存储的 Session/Run 快照的别名暴露给适配器或调用方。这适用于引擎组装的 model.Request 各值、tool.Registry.Resolve 返回的 ToolDefinition、model.Stream.Next 与 event.Stream.Next 返回的事件、RunHandle.Wait 返回的 RunResult，以及 Store 返回或接收的快照（Store 在保留输入快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的）。Live 接口句柄不适用本规则：model.Stream、event.Stream、tool.Executor 与 RunHandle 各有自己的生命周期契约，不会被拷贝。Registry.Resolve 返回的 ToolDefinition 是拷贝的数据值，与它一同返回的 Executor 是 live 句柄。Registry（#7）、事件流（#8）、引擎（#9）与 Store（#5）各自在其边界一侧实现拷贝；本契约先定下规则，让适配器与调用方在这些 Issue 落地前就能依赖它。
+
 消息角色不变量：system 和 user 消息只用文本；assistant 消息用文本和/或工具调用，绝不带工具结果；tool 消息恰好带一个工具结果且不带文本。工具输出只存在于工具结果中。无文本也无工具调用的 stop 响应属于协议错误，不是空消息。
 
-失败历史发布按 Agent 配置、可按 Run 覆盖、启动时冻结。默认失败或取消的 Run 不向 Session 历史发布任何内容（隔离），下一 Run 从上一个已完成的对话前缀开始。选择保留时，只发布最长有效已提交前缀加一个类型化失败通知；未完成的工具调用批次及之后内容全部排除，不伪造结果，通知须警告被省略的调用可能已经产生外部影响。同一 Run 内向模型报告的工具错误不受该策略影响：它只约束跨 Run 发布。后续 Run 即使在隔离策略下也会收到已发布的通知，因为通知属于历史，不是被保留的失败。
+失败历史发布按 Agent 配置、可按 Run 覆盖、启动时冻结。默认失败或取消的 Run 不向 Session 历史发布任何内容（隔离），下一 Run 从上一个已完成的对话前缀开始。选择保留时，只发布最长有效已提交前缀加一个类型化失败通知；未完成的工具调用批次及之后内容全部排除，不伪造结果，通知须警告被省略的调用可能已经产生外部影响。通知的 AfterMessageID 是该通知 Ref 所指失败 Run 的最后一条保留消息的 ID，若该 Run 未保留任何消息则为空；它绝不指向其他 Run 的消息。同一 Run 内向模型报告的工具错误不受该策略影响：它只约束跨 Run 发布。后续 Run 即使在隔离策略下也会收到已发布的通知，因为通知属于历史，不是被保留的失败。
 
 ## 2. 概念接口
 
 ```text
 Kernel.Start(context, RunRequest) -> RunHandle
+RunHandle.Ref() -> RunRef
 RunHandle.Events() -> ordered event stream
 RunHandle.Wait() -> terminal RunResult
 RunHandle.Cancel() -> acknowledgement
-Kernel.GetRun(runID) -> state snapshot
-Model.Stream(context, ModelRequest) -> ModelEvent stream
-ToolRegistry.Resolve(name) -> ToolDefinition + ToolExecutor
-ToolExecutor.Execute(context, validatedCall) -> 输出文本或错误；引擎据此构造 ToolResult
-Store.BeginRun(context, initialRun) -> Session and Run snapshots
-Store.CommitRun(context, RunCommit) -> Run snapshot
-Store.LoadSession(id), Store.LoadRun(id)
-Store.AbortRun(context, sessionID, runID)
+Kernel.GetRun(RunRef) -> state snapshot
+Model.Stream(context, model.Request) -> model.Event stream
+tool.Registry.Resolve(name) -> domain.ToolDefinition + tool.Executor
+tool.Executor.Execute(context, validatedCall) -> 输出文本或错误；引擎据此构造 ToolResult
+store.Store.BeginRun(context, initialRun) -> Session and Run snapshots
+store.Store.CommitRun(context, store.Commit) -> Run snapshot
+store.Store.LoadSession(id), store.Store.LoadRun(RunRef)
+store.Store.AbortRun(context, RunRef)
 ```
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
-BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Session 修订号在独占、释放与历史发布时变化；Run 修订号每次提交变化。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。Store 在保留初始快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；在保留前深拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝，并在保留输入快照前深拷贝，绝不改调用方的输入。
 
 ## 3. 状态与阶段
 
@@ -83,7 +86,7 @@ Running 各阶段均可通过外层边进入失败/取消。终态互斥且不�
 ## 4. 执行算法
 
 1. 校验配置，独占 Session，快照限制，记录输入与初始 Run。
-2. 由指令、有序消息、允许的工具 Schema 构造模型请求。合成的系统消息只为本次请求由冻结的 Run 配置生成；已发布的失败通知按发布顺序传给模型，作为明确标注的内核来源、非特权运行时数据，至少包含此前 Run 的 ID、终态、安全的错误码与错误信息、时间锚点和未完成批次警告。
+2. 由指令、有序消息、允许的工具 Schema 构造模型请求。合成的系统消息只为本次请求由冻结的 Run 配置生成；已发布的失败通知按发布顺序传给模型，作为明确标注的内核来源、非特权运行时数据，至少包含此前 Run 的完整 Ref、终态、安全的错误码与错误信息、时间锚点和未完成批次警告。
 3. 每次模型/工具调用（含失败和无效尝试）计一步；调用前检查截止时间、取消、剩余步数。默认不重试。
 4. 按调用 ID 累积文本及工具参数片段；不执行不完整参数。适配器将厂商索引映射为稳定 ID。适配器把厂商的完成原因归一化为 stop、tool_calls、length 或 content_filter 之一；无法识别的原因属于协议错误，绝不能当作成功停止。
 5. 完整响应有效后提交助手消息。无工具调用则提交最终 Completed；否则按声明顺序处理，每个调用生成一个关联结果，再调用模型。无文本也无工具调用的 stop 响应属于协议错误，不是空的最终消息。引擎拒绝标准化的模型响应时（例如重复调用 ID 或空助手响应），失败属于协议错误；invalid_input 只保留给宿主输入与配置，不用于转发模型响应。length 或 content_filter 属于未成功完成：Run 以模型错误失败，有效 Usage 只计一次，模型步骤失败，不提交残缺消息，不执行工具，不发出 model.completed 或 message.completed 事件。未成功完成时非法的 Usage 属于协议错误；此前已记录的有效累计保持不变，Run 取消与截止时间的既有优先级不变。
@@ -161,7 +164,7 @@ Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 mes
 - Created 在发出 run.started 或调用任何外部依赖之前提交为 Running；启动前取消的 Run 直接把 Created 提交为 Cancelled。
 - 系统指令按每次模型请求合成，绝不存入记录或历史。
 - 终态提交失败时，活跃 handle 以 Failed 与存储错误返回且无权威最终输出；GetRun 返回上一次成功存储的非终态快照，并用新的有界清理上下文尝试 AbortRun。清理失败时 Session 保持不可用，直到宿主介入。
-- BeginRun 是原子的：校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，出错时无部分修改。
+- BeginRun 是原子的：校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，出错时无部分修改。
 - 事件载荷按必需/可选表执行；序号从 1 开始，临时与最终消息事件共用一个 MessageID，model.completed 在 message.completed 之前。
 - 非流式 Provider 把完整文本与工具调用作为事件发出，再发完成事件；Wait 的上下文只取消等待本身，Wait 可多次调用。
 - 同一条助手消息内重复的 ToolCall ID 被拒绝。

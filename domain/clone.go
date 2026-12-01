@@ -1,4 +1,4 @@
-package axiom
+package domain
 
 import "bytes"
 
@@ -9,10 +9,10 @@ import "bytes"
 // can never corrupt stored state, and a later store write can never
 // change a snapshot already handed out.
 //
-// The methods are unexported: copying is an internal kernel mechanism.
-// Public snapshots are treated as read-only views; the store and the
-// engine, which live in this package, are the only callers that need to
-// produce copies.
+// The top-level snapshot Clone methods are exported: a Store
+// implementation in another package copies snapshots with them. The
+// nested helpers stay unexported; they are an internal mechanism of
+// this package.
 
 func (t ToolDefinition) clone() ToolDefinition {
 	if t.InputSchema != nil {
@@ -60,9 +60,9 @@ func (n RunFailureNotice) clone() RunFailureNotice {
 	return n
 }
 
-// clone returns a deep copy of s. History messages and failure notices
+// Clone returns a deep copy of s. History messages and failure notices
 // are copied, so mutating the copy never affects the original.
-func (s SessionSnapshot) clone() SessionSnapshot {
+func (s SessionSnapshot) Clone() SessionSnapshot {
 	if s.History != nil {
 		history := make([]Message, len(s.History))
 		for i, msg := range s.History {
@@ -80,10 +80,10 @@ func (s SessionSnapshot) clone() SessionSnapshot {
 	return s
 }
 
-// clone returns a deep copy of r. Configuration, steps, transcript, and
+// Clone returns a deep copy of r. Configuration, steps, transcript, and
 // the terminal error are copied, so mutating the copy never affects the
 // original.
-func (r RunSnapshot) clone() RunSnapshot {
+func (r RunSnapshot) Clone() RunSnapshot {
 	r.Config = r.Config.clone()
 	if r.Steps != nil {
 		steps := make([]Step, len(r.Steps))

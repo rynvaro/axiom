@@ -2,20 +2,20 @@
 
 [简体中文](zh-CN/spec.md) · [Architecture](architecture.md)
 
-**Status:** v0.0.1 behavioral contract, language-neutral, reconciled with the accepted core contracts design proposal ([Proposal 0001](proposals/0001-core-contracts.md), accepted in PR #12 and implemented in issue #4). Names are illustrative, not released signatures. MUST denotes an invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
+**Status:** v0.0.1 behavioral contract, language-neutral, reconciled with the accepted core contracts design proposal ([Proposal 0001](proposals/0001-core-contracts.md), accepted in PR #12 and implemented in issue #4). Package boundaries and the RunRef identity mapping follow [Proposal 0002](proposals/0002-package-architecture.md), accepted by the maintainer decision recorded in [Issue #15](https://github.com/rynvaro/axiom/issues/15#issuecomment-7314903248); PR #16 merged the proposal document. Names are illustrative, not released signatures. MUST denotes an invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
 
 ## 1. Data and ownership
 
 | Entity | Minimum fields / responsibility |
 | --- | --- |
 | AgentDefinition | ID, instructions, model reference, allowed tool definitions, default limits |
-| Session | ID, agent reference, ordered committed messages, revision |
-| Run | ID, session ID, resolved configuration snapshot, status, phase, step count, usage, timestamps, outcome |
+| Session | ID, agent reference, ordered committed messages |
+| Run | Ref (Session ID + Run ID), resolved configuration snapshot, status, phase, step count, usage, timestamps, outcome |
 | Step | ID, run ID, ordinal, kind (model/tool), status, attempt (1 initially), timing, outcome/error |
 | Message | ID, role (system/user/assistant/tool), typed content, optional tool calls or tool result correlation |
 | ToolCall | call ID, registered tool name, complete JSON arguments |
 | ToolResult | call ID, success/error status, typed result content |
-| Event | schema version, run ID, sequence, type, timestamp, optional step/message/call ID, typed payload |
+| Event | schema version, RunRef, sequence, type, timestamp, optional step/message/call ID, typed payload |
 | FailureHistoryPolicy | default isolate / opt-in retain for failed history publication |
 | RunFailureNotice | typed terminal notice for a failed Run under the retain policy |
 
@@ -23,30 +23,33 @@ IDs MUST be unique within their declared scope. A Run snapshots instructions, to
 
 Session history owns committed messages. The Run owns execution progress and its outcome. A session permits at most one active Run in v0.0.1; competing starts return a busy error, while distinct sessions may run independently. State is isolated per run/session. No implicit shared mutable state between runs.
 
+Mutable data values crossing a public boundary are independently owned deep copies: the two sides must not share mutable aliases. The engine must never expose an alias to frozen RunConfig or stored Session/Run snapshots to an adapter or consumer. This applies to the model.Request values assembled by the engine, the ToolDefinition returned by tool.Registry.Resolve, the events returned by model.Stream.Next and event.Stream.Next, the RunResult returned by RunHandle.Wait, and the snapshots returned by or supplied to the Store (a Store deep-copies input snapshots before retaining them and never mutates caller input; the caller may reuse its original after the call). Live interface handles are excluded from this rule: model.Stream, event.Stream, tool.Executor, and RunHandle are governed by their own lifecycle contracts and are not copied. A ToolDefinition returned by Registry.Resolve is a copied data value; the Executor returned alongside it is a live handle. The registry (#7), the event stream (#8), the engine (#9), and the Store (#5) implement the copying on their side of each boundary; this contract states the rule so adapters and consumers can rely on it before those issues land.
+
 Message role invariants: system and user messages use text only; assistant messages use text and/or tool calls, never a tool result; tool messages carry exactly one tool result and no text. Tool output lives only in the tool result. A stop response with neither text nor tool calls is a protocol error, not an empty message.
 
-Failed history publication is configurable per Agent, overridable per Run, and frozen at start. By default a failed or cancelled Run publishes nothing to its Session history (isolate), so the next Run starts from the last completed prefix. Opting in to retain publishes only the longest valid committed prefix plus a typed failure notice; an incomplete tool-call batch and everything after it are excluded, no fabricated results are published, and the notice warns that omitted tool calls may already have had external effects. Tool errors reported to the model inside the same Run are unaffected by this policy: it governs cross-Run publication only. Later Runs receive published notices even under the isolate policy, because a notice is history, not retained failure.
+Failed history publication is configurable per Agent, overridable per Run, and frozen at start. By default a failed or cancelled Run publishes nothing to its Session history (isolate), so the next Run starts from the last completed prefix. Opting in to retain publishes only the longest valid committed prefix plus a typed failure notice; an incomplete tool-call batch and everything after it are excluded, no fabricated results are published, and the notice warns that omitted tool calls may already have had external effects. The notice's AfterMessageID is the ID of the last retained message of the failed Run identified by the notice's Ref, or empty when that Run retained no message; it never refers to a message from another Run. Tool errors reported to the model inside the same Run are unaffected by this policy: it governs cross-Run publication only. Later Runs receive published notices even under the isolate policy, because a notice is history, not retained failure.
 
 ## 2. Conceptual ports and API
 
 ```text
 Kernel.Start(context, RunRequest) -> RunHandle
+RunHandle.Ref() -> RunRef
 RunHandle.Events() -> ordered event stream
 RunHandle.Wait() -> terminal RunResult
 RunHandle.Cancel() -> acknowledgement
-Kernel.GetRun(runID) -> state snapshot
-Model.Stream(context, ModelRequest) -> ModelEvent stream
-ToolRegistry.Resolve(name) -> ToolDefinition + ToolExecutor
-ToolExecutor.Execute(context, validatedCall) -> output text or error; the engine builds the ToolResult
-Store.BeginRun(context, initialRun) -> Session and Run snapshots
-Store.CommitRun(context, RunCommit) -> Run snapshot
-Store.LoadSession(id), Store.LoadRun(id)
-Store.AbortRun(context, sessionID, runID)
+Kernel.GetRun(RunRef) -> state snapshot
+Model.Stream(context, model.Request) -> model.Event stream
+tool.Registry.Resolve(name) -> domain.ToolDefinition + tool.Executor
+tool.Executor.Execute(context, validatedCall) -> output text or error; the engine builds the ToolResult
+store.Store.BeginRun(context, initialRun) -> Session and Run snapshots
+store.Store.CommitRun(context, store.Commit) -> Run snapshot
+store.Store.LoadSession(id), store.Store.LoadRun(RunRef)
+store.Store.AbortRun(context, RunRef)
 ```
 
 These are behavioral contracts, not language-specific code. A non-streaming provider emits its full text and tool calls as events followed by the completed event; it must not claim token streaming. The kernel must collect a complete normalized response for state and history. The host injects model, registry and store. A minimal memory implementation and fake adapters are sufficient initially. A commit atomically updates related run/session/message changes in the in-memory store; durable transaction semantics are deferred.
 
-BeginRun is one atomic operation: create the Session if absent, verify the AgentID binding, reject an occupied Session or a duplicate RunID, record the Created Run (including the user message), reserve the Session by RunID, and return snapshots with assigned revisions. No partial mutations on error. CommitRun checks identity, the active reservation, and the expected Run revision; it copies the supplied complete next snapshot and increments the Run revision, and a terminal commit also releases the reservation atomically. Terminal publication happens in the same transaction: on Completed the entire validated transcript is appended to Session history, and on Failed or Cancelled the frozen failure history policy is applied. No partial commits on error. The Session revision changes on reservation, release, and history publication; the Run revision changes on each commit. AbortRun is idempotent and owner-checked: it releases only that Run's reservation, never publishes history, and does not delete recorded evidence. Store implementations must return deep copies of snapshots.
+BeginRun is one atomic operation: create the Session if absent, verify the AgentID binding, reject an occupied Session or a duplicate RunID within the same Session, record the Created Run (including the user message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. The Store deep-copies the supplied initial snapshot before retaining it and never mutates caller input; the caller may reuse its original after the call. CommitRun checks identity, the active reservation, and the expected Run revision; it deep-copies the supplied complete next snapshot before retaining it and increments the Run revision, and a terminal commit also releases the reservation atomically. Terminal publication happens in the same transaction: on Completed the entire validated transcript is appended to Session history, and on Failed or Cancelled the frozen failure history policy is applied. No partial commits on error. The Run revision changes on each commit; the Session has no revision. AbortRun is idempotent and owner-checked: it releases only that Run's reservation, never publishes history, and does not delete recorded evidence. Store implementations must return deep copies of snapshots and deep-copy input snapshots before retaining them; they never mutate caller input.
 
 ## 3. Lifecycle and phases
 
@@ -83,7 +86,7 @@ Cancellation is cooperative: it reaches the active model stream and tool executo
 ## 4. Execution algorithm
 
 1. Validate configuration, reserve the session, snapshot limits, persist input and initialize Run.
-2. Construct model request from instructions, ordered committed messages and registered allowed tool schemas. The synthesized system message is built from the frozen Run configuration for this request only; published failure notices are passed to the model in publication order, as explicitly labeled kernel-origin, non-privileged runtime data, with at least the prior Run ID, its terminal status, a safe error code and message, a chronological anchor, and an incomplete-batch warning.
+2. Construct model request from instructions, ordered committed messages and registered allowed tool schemas. The synthesized system message is built from the frozen Run configuration for this request only; published failure notices are passed to the model in publication order, as explicitly labeled kernel-origin, non-privileged runtime data, with at least the prior Run's complete Ref, its terminal status, a safe error code and message, a chronological anchor, and an incomplete-batch warning.
 3. Check deadline, cancellation and remaining step budget before starting each model/tool step; count each invocation (including failed or invalid attempted invocations) once. No retries by default.
 4. Consume model stream, accumulate text and tool argument fragments by call identity. Do not execute fragments. A provider-specific adapter resolves wire-level indices into stable call IDs. The adapter normalizes the provider finish reason to one of stop, tool_calls, length, or content_filter; an unrecognized provider reason is a protocol error, never a successful stop.
 5. On a valid final model response, commit one assistant message. If it contains no tool calls, commit terminal Completed with final output. If calls exist, process in declared order, producing exactly one correlated result per call before another model request. A stop response with neither text nor tool calls is a protocol error, not an empty final message. When the engine rejects a normalized model response (for example duplicate call IDs or an empty assistant response), the failure is a protocol error; invalid input is reserved for host input and configuration and is not forwarded for model responses. A length or content-filter completion is an unsuccessful completion: it fails the Run with a model error, the reported valid Usage is counted once, the model step fails, no partial message is committed, no tools are executed, and no model.completed or message.completed event is emitted. Invalid Usage on an unsuccessful completion is a protocol error; previously recorded valid totals are preserved and existing Run cancellation and deadline precedence is kept.
@@ -163,7 +166,7 @@ Error categories: invalid_input, session_busy, not_found, model_error, protocol_
 - Created is committed to Running before run.started or any external invocation; a Run cancelled before starting commits Created to Cancelled.
 - System instructions are synthesized per model request and never stored in transcript or history.
 - A failed terminal commit resolves the live handle with Failed and a storage error and no authoritative final output; GetRun shows the last persisted nonterminal snapshot, and AbortRun is attempted with a fresh bounded cleanup context. If cleanup fails, the Session stays unavailable until host intervention.
-- BeginRun is atomic: AgentID binding is verified, an occupied Session or a duplicate RunID is rejected, and there are no partial mutations on error.
+- BeginRun is atomic: AgentID binding is verified, an occupied Session or a duplicate RunID within the same Session is rejected, and there are no partial mutations on error.
 - Event payloads follow the required/optional table; sequence numbers start at 1, provisional and final message events share one MessageID, and model.completed precedes message.completed.
 - A non-streaming provider emits its full text and tool calls as events followed by the completed event; Wait's context cancels only the wait, and Wait may be called more than once.
 - Duplicate ToolCall IDs in one assistant message are rejected.

@@ -1,4 +1,4 @@
-package axiom_test
+package domain_test
 
 import (
 	"errors"
@@ -6,15 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rynvaro/axiom"
+	"github.com/rynvaro/axiom/domain"
 )
 
-func validLimits() axiom.RunLimits {
-	return axiom.RunLimits{MaxSteps: 5, Timeout: time.Minute}
+func validLimits() domain.RunLimits {
+	return domain.RunLimits{MaxSteps: 5, Timeout: time.Minute}
 }
 
-func validAgent() axiom.AgentDefinition {
-	return axiom.AgentDefinition{
+func validAgent() domain.AgentDefinition {
+	return domain.AgentDefinition{
 		ID: "agent-1", Instructions: "Be helpful.",
 		ModelRef: "fake-model", DefaultLimits: validLimits(),
 	}
@@ -23,16 +23,16 @@ func validAgent() axiom.AgentDefinition {
 func TestRunLimitsValidate(t *testing.T) {
 	cases := []struct {
 		name    string
-		limits  axiom.RunLimits
+		limits  domain.RunLimits
 		wantErr bool
 	}{
 		{"valid", validLimits(), false},
-		{"valid with invocation timeout", axiom.RunLimits{MaxSteps: 1, Timeout: time.Second, InvocationTimeout: time.Second}, false},
-		{"zero max steps", axiom.RunLimits{MaxSteps: 0, Timeout: time.Minute}, true},
-		{"negative max steps", axiom.RunLimits{MaxSteps: -1, Timeout: time.Minute}, true},
-		{"zero timeout", axiom.RunLimits{MaxSteps: 5, Timeout: 0}, true},
-		{"negative timeout", axiom.RunLimits{MaxSteps: 5, Timeout: -time.Second}, true},
-		{"negative invocation timeout", axiom.RunLimits{MaxSteps: 5, Timeout: time.Minute, InvocationTimeout: -time.Second}, true},
+		{"valid with invocation timeout", domain.RunLimits{MaxSteps: 1, Timeout: time.Second, InvocationTimeout: time.Second}, false},
+		{"zero max steps", domain.RunLimits{MaxSteps: 0, Timeout: time.Minute}, true},
+		{"negative max steps", domain.RunLimits{MaxSteps: -1, Timeout: time.Minute}, true},
+		{"zero timeout", domain.RunLimits{MaxSteps: 5, Timeout: 0}, true},
+		{"negative timeout", domain.RunLimits{MaxSteps: 5, Timeout: -time.Second}, true},
+		{"negative invocation timeout", domain.RunLimits{MaxSteps: 5, Timeout: time.Minute, InvocationTimeout: -time.Second}, true},
 	}
 	for _, c := range cases {
 		err := c.limits.Validate()
@@ -43,8 +43,8 @@ func TestRunLimitsValidate(t *testing.T) {
 			t.Errorf("%s: unexpected error: %v", c.name, err)
 		}
 		if err != nil {
-			var runErr *axiom.RunError
-			if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorInvalidInput {
+			var runErr *domain.RunError
+			if !errors.As(err, &runErr) || runErr.Code != domain.ErrorInvalidInput {
 				t.Errorf("%s: error should be an invalid_input RunError, got %v", c.name, err)
 			}
 		}
@@ -66,7 +66,7 @@ func TestAgentDefinitionValidate(t *testing.T) {
 		t.Error("agent with invalid limits should not validate")
 	}
 	agent = validAgent()
-	agent.FailureHistoryPolicy = axiom.FailureHistoryPolicy(7)
+	agent.FailureHistoryPolicy = domain.FailureHistoryPolicy(7)
 	if err := agent.Validate(); err == nil {
 		t.Error("agent with unknown policy should not validate")
 	}
@@ -78,7 +78,7 @@ func TestAgentDefinitionValidate(t *testing.T) {
 }
 
 func TestRunRequestValidate(t *testing.T) {
-	req := axiom.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
+	req := domain.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
 	if err := req.Validate(); err != nil {
 		t.Errorf("valid request should validate: %v", err)
 	}
@@ -86,21 +86,21 @@ func TestRunRequestValidate(t *testing.T) {
 	if err := req.Validate(); err == nil {
 		t.Error("request with empty SessionID should not validate")
 	}
-	req = axiom.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
-	req.Limits = &axiom.RunLimits{MaxSteps: 0, Timeout: time.Minute}
+	req = domain.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
+	req.Limits = &domain.RunLimits{MaxSteps: 0, Timeout: time.Minute}
 	if err := req.Validate(); err == nil {
 		t.Error("request with invalid Limits override should not validate")
 	}
-	req = axiom.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
-	unknown := axiom.FailureHistoryPolicy(9)
+	req = domain.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
+	unknown := domain.FailureHistoryPolicy(9)
 	req.FailureHistoryPolicy = &unknown
 	if err := req.Validate(); err == nil {
 		t.Error("request with unknown policy override should not validate")
 	}
 	// An explicit Isolate override is valid even though it equals the
 	// zero value: explicitness is what matters, not the value.
-	req = axiom.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
-	isolate := axiom.FailureHistoryIsolate
+	req = domain.RunRequest{SessionID: "sess-1", Agent: validAgent(), Input: "hi"}
+	isolate := domain.FailureHistoryIsolate
 	req.FailureHistoryPolicy = &isolate
 	if err := req.Validate(); err != nil {
 		t.Errorf("request with explicit Isolate override should validate: %v", err)
@@ -108,7 +108,7 @@ func TestRunRequestValidate(t *testing.T) {
 }
 
 func TestToolDefinitionValidate(t *testing.T) {
-	valid := axiom.ToolDefinition{
+	valid := domain.ToolDefinition{
 		Name:        "calculator",
 		Description: "Adds numbers.",
 		InputSchema: []byte(`{"type":"object","properties":{"a":{"type":"number"}},"required":["a"]}`),
@@ -123,15 +123,15 @@ func TestToolDefinitionValidate(t *testing.T) {
 	}
 	cases := []struct {
 		name string
-		tool axiom.ToolDefinition
+		tool domain.ToolDefinition
 	}{
-		{"empty name", axiom.ToolDefinition{InputSchema: []byte(`{"type":"object"}`)}},
-		{"empty schema", axiom.ToolDefinition{Name: "calculator"}},
-		{"malformed JSON", axiom.ToolDefinition{Name: "calculator", InputSchema: []byte(`{`)}},
-		{"non-object root", axiom.ToolDefinition{Name: "calculator", InputSchema: []byte(`[]`)}},
-		{"missing type", axiom.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"properties":{}}`)}},
-		{"wrong type", axiom.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"type":"string"}`)}},
-		{"wrong dialect", axiom.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`)}},
+		{"empty name", domain.ToolDefinition{InputSchema: []byte(`{"type":"object"}`)}},
+		{"empty schema", domain.ToolDefinition{Name: "calculator"}},
+		{"malformed JSON", domain.ToolDefinition{Name: "calculator", InputSchema: []byte(`{`)}},
+		{"non-object root", domain.ToolDefinition{Name: "calculator", InputSchema: []byte(`[]`)}},
+		{"missing type", domain.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"properties":{}}`)}},
+		{"wrong type", domain.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"type":"string"}`)}},
+		{"wrong dialect", domain.ToolDefinition{Name: "calculator", InputSchema: []byte(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`)}},
 	}
 	for _, c := range cases {
 		if err := c.tool.Validate(); err == nil {
@@ -141,13 +141,13 @@ func TestToolDefinitionValidate(t *testing.T) {
 }
 
 func TestStepValidate(t *testing.T) {
-	model := axiom.Step{ID: "step-1", Ordinal: 1, Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 1}
+	model := domain.Step{ID: "step-1", Ordinal: 1, Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 1}
 	if err := model.Validate(); err != nil {
 		t.Errorf("valid model step should validate: %v", err)
 	}
-	tool := axiom.Step{
-		ID: "step-2", Ordinal: 2, Kind: axiom.StepKindTool,
-		Status: axiom.StepStatusRunning, Attempt: 1,
+	tool := domain.Step{
+		ID: "step-2", Ordinal: 2, Kind: domain.StepKindTool,
+		Status: domain.StepStatusRunning, Attempt: 1,
 		ModelStepID: "step-1", ToolCallID: "call-1",
 	}
 	if err := tool.Validate(); err != nil {
@@ -155,17 +155,17 @@ func TestStepValidate(t *testing.T) {
 	}
 	cases := []struct {
 		name string
-		step axiom.Step
+		step domain.Step
 	}{
-		{"empty ID", axiom.Step{Ordinal: 1, Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 1}},
-		{"ordinal zero", axiom.Step{ID: "s", Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 1}},
-		{"unknown kind", axiom.Step{ID: "s", Ordinal: 1, Kind: "other", Status: axiom.StepStatusRunning, Attempt: 1}},
-		{"unknown status", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindModel, Status: "done", Attempt: 1}},
-		{"attempt zero", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 0}},
-		{"attempt two", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 2}},
-		{"model step with parent IDs", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindModel, Status: axiom.StepStatusRunning, Attempt: 1, ModelStepID: "s0"}},
-		{"tool step without parent IDs", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindTool, Status: axiom.StepStatusRunning, Attempt: 1}},
-		{"tool step without call ID", axiom.Step{ID: "s", Ordinal: 1, Kind: axiom.StepKindTool, Status: axiom.StepStatusRunning, Attempt: 1, ModelStepID: "s0"}},
+		{"empty ID", domain.Step{Ordinal: 1, Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 1}},
+		{"ordinal zero", domain.Step{ID: "s", Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 1}},
+		{"unknown kind", domain.Step{ID: "s", Ordinal: 1, Kind: "other", Status: domain.StepStatusRunning, Attempt: 1}},
+		{"unknown status", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindModel, Status: "done", Attempt: 1}},
+		{"attempt zero", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 0}},
+		{"attempt two", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 2}},
+		{"model step with parent IDs", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindModel, Status: domain.StepStatusRunning, Attempt: 1, ModelStepID: "s0"}},
+		{"tool step without parent IDs", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindTool, Status: domain.StepStatusRunning, Attempt: 1}},
+		{"tool step without call ID", domain.Step{ID: "s", Ordinal: 1, Kind: domain.StepKindTool, Status: domain.StepStatusRunning, Attempt: 1, ModelStepID: "s0"}},
 	}
 	for _, c := range cases {
 		if err := c.step.Validate(); err == nil {
@@ -175,32 +175,32 @@ func TestStepValidate(t *testing.T) {
 }
 
 func TestMessageValidate(t *testing.T) {
-	valid := []axiom.Message{
-		{ID: "m1", RunID: "run-1", Role: axiom.MessageRoleUser, Text: "hi"},
-		{ID: "m2", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", Text: "hello"},
-		{ID: "m3", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", ToolCalls: []axiom.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
-		{ID: "m4", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-1", Text: "   "},
+	valid := []domain.Message{
+		{ID: "m1", RunID: "run-1", Role: domain.MessageRoleUser, Text: "hi"},
+		{ID: "m2", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "step-1", Text: "hello"},
+		{ID: "m3", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "step-1", ToolCalls: []domain.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
+		{ID: "m4", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "step-1", Text: "   "},
 		// The same call ID in a different model step is fine: uniqueness
 		// is required only within one assistant message.
-		{ID: "m7", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "step-2", ToolCalls: []axiom.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
+		{ID: "m7", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "step-2", ToolCalls: []domain.ToolCall{{ID: "call-1", Name: "calculator", Arguments: "{}"}}},
 		{
-			ID: "m5", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "step-1",
-			ToolResult: &axiom.ToolResult{ModelStepID: "step-1", CallID: "call-1", Text: "2"},
+			ID: "m5", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "step-1",
+			ToolResult: &domain.ToolResult{ModelStepID: "step-1", CallID: "call-1", Text: "2"},
 		},
 		{
-			ID: "m6", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "step-1",
-			ToolResult: &axiom.ToolResult{
+			ID: "m6", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "step-1",
+			ToolResult: &domain.ToolResult{
 				ModelStepID: "step-1", CallID: "call-1",
-				Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed"},
+				Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed"},
 			},
 		},
 		{
 			// A nested Failure ToolCallID that matches the result's
 			// CallID is valid; an empty nested ID is also allowed.
-			ID: "m8", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "step-1",
-			ToolResult: &axiom.ToolResult{
+			ID: "m8", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "step-1",
+			ToolResult: &domain.ToolResult{
 				ModelStepID: "step-1", CallID: "call-1",
-				Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed", ToolCallID: "call-1"},
+				Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-1"},
 			},
 		},
 	}
@@ -211,24 +211,24 @@ func TestMessageValidate(t *testing.T) {
 	}
 	invalid := []struct {
 		name string
-		msg  axiom.Message
+		msg  domain.Message
 	}{
-		{"empty ID", axiom.Message{RunID: "run-1", Role: axiom.MessageRoleUser, Text: "hi"}},
-		{"empty RunID", axiom.Message{ID: "m", Role: axiom.MessageRoleUser, Text: "hi"}},
-		{"unknown role", axiom.Message{ID: "m", RunID: "run-1", Role: "narrator", Text: "hi"}},
-		{"user with tool calls", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleUser, Text: "hi", ToolCalls: []axiom.ToolCall{{ID: "c", Name: "t"}}}},
-		{"user with tool result", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleUser, Text: "hi", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c"}}},
-		{"assistant with tool result", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s", Text: "hi", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c"}}},
-		{"assistant without model step", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, Text: "hi"}},
-		{"assistant empty response", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s"}},
-		{"assistant empty call", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []axiom.ToolCall{{Name: "t"}}}},
-		{"assistant duplicate call ID", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []axiom.ToolCall{{ID: "c", Name: "t1"}, {ID: "c", Name: "t2"}}}},
-		{"tool with text", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", Text: "2", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c"}}},
-		{"tool without result", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s"}},
-		{"tool step mismatch", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s1", ToolResult: &axiom.ToolResult{ModelStepID: "s2", CallID: "c"}}},
-		{"tool error with text", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed"}}}},
-		{"tool unknown failure code", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "c", Failure: &axiom.RunError{Code: "bogus", Message: "failed"}}}},
-		{"tool failure call ID mismatch", axiom.Message{ID: "m", RunID: "run-1", Role: axiom.MessageRoleTool, ModelStepID: "s", ToolResult: &axiom.ToolResult{ModelStepID: "s", CallID: "call-1", Failure: &axiom.RunError{Code: axiom.ErrorTool, Message: "failed", ToolCallID: "call-2"}}}},
+		{"empty ID", domain.Message{RunID: "run-1", Role: domain.MessageRoleUser, Text: "hi"}},
+		{"empty RunID", domain.Message{ID: "m", Role: domain.MessageRoleUser, Text: "hi"}},
+		{"unknown role", domain.Message{ID: "m", RunID: "run-1", Role: "narrator", Text: "hi"}},
+		{"user with tool calls", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleUser, Text: "hi", ToolCalls: []domain.ToolCall{{ID: "c", Name: "t"}}}},
+		{"user with tool result", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleUser, Text: "hi", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c"}}},
+		{"assistant with tool result", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "s", Text: "hi", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c"}}},
+		{"assistant without model step", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleAssistant, Text: "hi"}},
+		{"assistant empty response", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "s"}},
+		{"assistant empty call", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []domain.ToolCall{{Name: "t"}}}},
+		{"assistant duplicate call ID", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleAssistant, ModelStepID: "s", ToolCalls: []domain.ToolCall{{ID: "c", Name: "t1"}, {ID: "c", Name: "t2"}}}},
+		{"tool with text", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", Text: "2", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c"}}},
+		{"tool without result", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s"}},
+		{"tool step mismatch", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s1", ToolResult: &domain.ToolResult{ModelStepID: "s2", CallID: "c"}}},
+		{"tool error with text", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed"}}}},
+		{"tool unknown failure code", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: "bogus", Message: "failed"}}}},
+		{"tool failure call ID mismatch", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "call-1", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-2"}}}},
 	}
 	for _, c := range invalid {
 		if err := c.msg.Validate(); err == nil {
@@ -238,9 +238,9 @@ func TestMessageValidate(t *testing.T) {
 }
 
 func TestRunConfigValidate(t *testing.T) {
-	cfg := axiom.RunConfig{
+	cfg := domain.RunConfig{
 		AgentID: "agent-1", Instructions: "Be helpful.", ModelRef: "fake-model",
-		Tools:  []axiom.ToolDefinition{{Name: "calculator", InputSchema: []byte(`{"type":"object"}`)}},
+		Tools:  []domain.ToolDefinition{{Name: "calculator", InputSchema: []byte(`{"type":"object"}`)}},
 		Limits: validLimits(),
 	}
 	if err := cfg.Validate(); err != nil {
@@ -250,9 +250,9 @@ func TestRunConfigValidate(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Error("run config with empty AgentID should not validate")
 	}
-	cfg = axiom.RunConfig{
+	cfg = domain.RunConfig{
 		AgentID: "agent-1", Limits: validLimits(),
-		Tools: []axiom.ToolDefinition{{Name: "", InputSchema: []byte(`{"type":"object"}`)}},
+		Tools: []domain.ToolDefinition{{Name: "", InputSchema: []byte(`{"type":"object"}`)}},
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Error("run config with an invalid tool definition should not validate")
@@ -262,7 +262,7 @@ func TestRunConfigValidate(t *testing.T) {
 func int64ptr(v int64) *int64 { return &v }
 
 func TestUsageSummaryAdd(t *testing.T) {
-	var summary axiom.UsageSummary
+	var summary domain.UsageSummary
 	// A failed attempt reports no usage but still counts as one model
 	// invocation.
 	if err := summary.Add(nil); err != nil {
@@ -275,7 +275,7 @@ func TestUsageSummaryAdd(t *testing.T) {
 		t.Error("Add(nil) must not change any tally")
 	}
 	// A completed invocation reports all three dimensions.
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(10), OutputTokens: int64ptr(20), TotalTokens: int64ptr(30)}); err != nil {
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(10), OutputTokens: int64ptr(20), TotalTokens: int64ptr(30)}); err != nil {
 		t.Fatalf("Add with values should not fail: %v", err)
 	}
 	if summary.ModelInvocations != 2 {
@@ -289,7 +289,7 @@ func TestUsageSummaryAdd(t *testing.T) {
 	}
 	// Zero is a reported value, distinct from unknown: it increments the
 	// report count without changing the sum.
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(0)}); err != nil {
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(0)}); err != nil {
 		t.Fatalf("Add with zero should not fail: %v", err)
 	}
 	if summary.Input.KnownSum != 10 || summary.Input.ReportedInvocations != 2 {
@@ -301,19 +301,19 @@ func TestUsageSummaryAdd(t *testing.T) {
 }
 
 func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
-	var summary axiom.UsageSummary
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(5)}); err != nil {
+	var summary domain.UsageSummary
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(5)}); err != nil {
 		t.Fatalf("setup Add should not fail: %v", err)
 	}
 	before := summary
 	// A negative value is a protocol error: the attempt is counted, but
 	// all token tallies are left unchanged.
-	err := summary.Add(&axiom.Usage{InputTokens: int64ptr(-1), OutputTokens: int64ptr(7)})
+	err := summary.Add(&domain.Usage{InputTokens: int64ptr(-1), OutputTokens: int64ptr(7)})
 	if err == nil {
 		t.Fatal("Add with a negative value should fail")
 	}
-	var runErr *axiom.RunError
-	if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
+	var runErr *domain.RunError
+	if !errors.As(err, &runErr) || runErr.Code != domain.ErrorProtocol {
 		t.Errorf("negative usage should be a protocol_error RunError, got %v", err)
 	}
 	if summary.ModelInvocations != before.ModelInvocations+1 {
@@ -323,13 +323,13 @@ func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
 		t.Errorf("a failed Add must leave all tallies unchanged:\n got %+v\nwant %+v", summary, before)
 	}
 	// An overflowing value is a protocol error with the same semantics.
-	summary = axiom.UsageSummary{Input: axiom.TokenTally{KnownSum: math.MaxInt64 - 1, ReportedInvocations: 1}}
+	summary = domain.UsageSummary{Input: domain.TokenTally{KnownSum: math.MaxInt64 - 1, ReportedInvocations: 1}}
 	before = summary
-	err = summary.Add(&axiom.Usage{InputTokens: int64ptr(2)})
+	err = summary.Add(&domain.Usage{InputTokens: int64ptr(2)})
 	if err == nil {
 		t.Fatal("Add with an overflowing value should fail")
 	}
-	if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
+	if !errors.As(err, &runErr) || runErr.Code != domain.ErrorProtocol {
 		t.Errorf("overflowing usage should be a protocol_error RunError, got %v", err)
 	}
 	if summary.ModelInvocations != before.ModelInvocations+1 {
@@ -346,11 +346,11 @@ func TestUsageSummaryAddRejectsInvalidValues(t *testing.T) {
 // report, ReportedInvocations must stay below ModelInvocations, so the
 // known subtotal is never mistaken for an exact total.
 func TestUsageSummaryAddCountsAttemptOnInvalidReport(t *testing.T) {
-	var summary axiom.UsageSummary
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(5)}); err != nil {
+	var summary domain.UsageSummary
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(5)}); err != nil {
 		t.Fatalf("setup Add should not fail: %v", err)
 	}
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(-1)}); err == nil {
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(-1)}); err == nil {
 		t.Fatal("Add with a negative value should fail")
 	}
 	if summary.ModelInvocations != 2 {
@@ -367,12 +367,12 @@ func TestUsageSummaryAddCountsAttemptOnInvalidReport(t *testing.T) {
 func TestUsageSummaryAddCounterOverflow(t *testing.T) {
 	// An invocation counter at its maximum cannot count another
 	// attempt; the overflow is a protocol error and nothing changes.
-	summary := axiom.UsageSummary{ModelInvocations: math.MaxInt}
+	summary := domain.UsageSummary{ModelInvocations: math.MaxInt}
 	if err := summary.Add(nil); err == nil {
 		t.Fatal("Add at the invocation counter maximum should fail")
 	} else {
-		var runErr *axiom.RunError
-		if !errors.As(err, &runErr) || runErr.Code != axiom.ErrorProtocol {
+		var runErr *domain.RunError
+		if !errors.As(err, &runErr) || runErr.Code != domain.ErrorProtocol {
 			t.Errorf("counter overflow should be a protocol_error RunError, got %v", err)
 		}
 	}
@@ -381,8 +381,8 @@ func TestUsageSummaryAddCounterOverflow(t *testing.T) {
 	}
 	// A report counter at its maximum rejects the report, but the
 	// attempt itself is still counted and other tallies are untouched.
-	summary = axiom.UsageSummary{Input: axiom.TokenTally{KnownSum: 5, ReportedInvocations: math.MaxInt}}
-	if err := summary.Add(&axiom.Usage{InputTokens: int64ptr(1)}); err == nil {
+	summary = domain.UsageSummary{Input: domain.TokenTally{KnownSum: 5, ReportedInvocations: math.MaxInt}}
+	if err := summary.Add(&domain.Usage{InputTokens: int64ptr(1)}); err == nil {
 		t.Fatal("Add with a report counter at its maximum should fail")
 	}
 	if summary.ModelInvocations != 1 {
