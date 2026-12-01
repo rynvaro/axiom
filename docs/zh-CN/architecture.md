@@ -27,7 +27,7 @@ Axiom 是独立的执行库，而不是空壳或完整产品。最小执行单�
 
 箭头表示外部模块的代码依赖方向，内核内部方框表示逻辑组成。适配器实现内核契约，应用负责组装；内核不导入适配器。没有真实需求时不暴露内部实现，也不引入动态插件或依赖注入框架。
 
-Go 包划分为 `domain`（共享执行词汇，仅标准库）、`store`、`model`、`tool`、`event`（接口包）与根包 `axiom`（RunHandle 接口；Kernel 引擎在 Issue #9 中实现）。见[提案 0002](proposals/0002-package-architecture.md)。
+Go 包划分为 `domain`（共享执行词汇，仅标准库）、`store`、`model`、`tool`、`event`（接口包）与根包 `axiom`（RunHandle 接口；Kernel 引擎在 Issue #9 中实现）。见[提案 0002](proposals/0002-package-architecture.md)。内存 Store 适配器在 `store/memory` 中：每个 Session 一个条目，各有自己的锁，持有其 Run 与 Session 快照；终态发布规则是纯函数 `store.TerminalHistory`，供未来适配器共用。
 
 ## 3. 领域模型
 

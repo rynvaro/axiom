@@ -6,6 +6,8 @@
 
 **部分内容已被[提案 0002](0002-package-architecture.md)（包架构与公开 API 组织，维护者决定见 Issue #15，PR #16 合并的是提案文档）取代：** 单一根包布局与基于 RunID 的身份字段，已由 `domain`、`store`、`model`、`tool`、`event` 包与 RunRef 字段映射取代。核心契约决策 D1–D6 仍然成立；确切的已批准 Go 签名现记录在这些包及其 GoDoc 中，不只在根包。
 
+**附录（Issue #5，PR #14）：** Store 设计按维护者已批准的生产导向重做细化：`RunRef{SessionID, RunID}` 是完整的 Run 身份；Session 是聚合与原子事务边界，采用每 Session 独立锁、无全局 Run 索引；已发布快照内部不可变；`store.TerminalHistory` 是共用的纯终态发布规则；提交的 RunConfig 必须与入场时冻结的一致。内存实现在 `store/memory` 中。核心契约决策 D1–D6 仍然成立。
+
 ## 1. 范围与决策摘要
 
 定义 #5（存储）、#6（模型）、#7（工具）、#8（事件与控制）和 #9（引擎）所需的共享契约。不在 #4 中实现这些子系统。不包含模型提供商 SDK、HTTP/SSE、MCP、RAG、持久化恢复、审批、调度器、多 Agent 协议或新的生产依赖。维护者有意暂不确定包及目录布局。
