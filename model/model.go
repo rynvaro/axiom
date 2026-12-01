@@ -78,6 +78,12 @@ func (k EventKind) Valid() bool {
 // from the frozen RunConfig, the published Session history, and the Run's
 // staged transcript. Messages are ordered; the synthesized system message
 // comes first and is derived from RunConfig for this request only.
+//
+// The Request values are independently owned deep copies of the
+// engine's frozen state: Messages, Tools, and FailureNotices (including
+// nested RawMessage bytes and RunError pointers) are copies, not
+// aliases to frozen RunConfig or stored snapshots. The adapter owns the
+// values it receives and may retain them.
 type Request struct {
 	// Ref is the complete identity of the Run this request belongs to.
 	Ref domain.RunRef
@@ -140,7 +146,10 @@ type Model interface {
 // cancellation, return promptly when cancelled, and make Close
 // idempotent and nonblocking with respect to remote work.
 type Stream interface {
-	// Next returns the next normalized model event, or an error.
+	// Next returns the next normalized model event, or an error. Each
+	// event returned by Next is independently owned by the caller; the
+	// stream must not retain a mutable alias to a returned event or
+	// mutate it afterwards.
 	Next(ctx context.Context) (Event, error)
 	// Close releases the stream.
 	Close() error

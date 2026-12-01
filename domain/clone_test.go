@@ -31,7 +31,7 @@ func TestSessionSnapshotCloneIsolation(t *testing.T) {
 		FailureNotices: []RunFailureNotice{
 			{
 				Ref: RunRef{SessionID: "sess-1", RunID: "run-0"}, Status: RunStatusFailed,
-				Failure: &RunError{Code: ErrorInternal, Message: "boom"},
+				Failure: &RunError{Ref: RunRef{SessionID: "sess-1", RunID: "run-0"}, Code: ErrorInternal, Message: "boom"},
 			},
 		},
 	}
@@ -41,6 +41,7 @@ func TestSessionSnapshotCloneIsolation(t *testing.T) {
 	original.History[1].ToolCalls[0].Name = "other"
 	original.History[2].ToolResult.Text = "changed"
 	original.FailureNotices[0].Failure.Message = "changed"
+	original.FailureNotices[0].Failure.Ref.RunID = "run-9"
 	if copied.History[0].Text != "hi" {
 		t.Errorf("cloned history text = %q, want hi", copied.History[0].Text)
 	}
@@ -52,6 +53,9 @@ func TestSessionSnapshotCloneIsolation(t *testing.T) {
 	}
 	if copied.FailureNotices[0].Failure.Message != "boom" {
 		t.Errorf("cloned notice failure = %q, want boom", copied.FailureNotices[0].Failure.Message)
+	}
+	if copied.FailureNotices[0].Failure.Ref != (RunRef{SessionID: "sess-1", RunID: "run-0"}) {
+		t.Errorf("cloned notice failure Ref = %+v, want run-0", copied.FailureNotices[0].Failure.Ref)
 	}
 }
 
@@ -66,19 +70,21 @@ func TestRunSnapshotCloneIsolation(t *testing.T) {
 		},
 		Status: RunStatusFailed,
 		Steps: []Step{
-			{ID: "step-1", Ordinal: 1, Kind: StepKindModel, Status: StepStatusFailed, Attempt: 1, Failure: &RunError{Code: ErrorModel, Message: "bad"}},
+			{ID: "step-1", Ordinal: 1, Kind: StepKindModel, Status: StepStatusFailed, Attempt: 1, Failure: &RunError{Ref: RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: ErrorModel, Message: "bad"}},
 		},
 		Transcript: []Message{
 			{ID: "msg-1", RunID: "run-1", Role: MessageRoleUser, Text: "hi"},
 		},
-		Failure: &RunError{Code: ErrorModel, Message: "bad"},
+		Failure: &RunError{Ref: RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: ErrorModel, Message: "bad"},
 	}
 	copied := original.Clone()
 	original.Config.Tools[0].InputSchema[0] = 'X'
 	original.Config.Tools[0].Name = "other"
 	original.Steps[0].Failure.Message = "changed"
+	original.Steps[0].Failure.Ref.RunID = "run-9"
 	original.Transcript[0].Text = "changed"
 	original.Failure.Message = "changed"
+	original.Failure.Ref.RunID = "run-9"
 	if string(copied.Config.Tools[0].InputSchema) != `{"type":"object"}` {
 		t.Errorf("cloned schema bytes = %s, want original JSON", copied.Config.Tools[0].InputSchema)
 	}
@@ -88,11 +94,17 @@ func TestRunSnapshotCloneIsolation(t *testing.T) {
 	if copied.Steps[0].Failure.Message != "bad" {
 		t.Errorf("cloned step failure = %q, want bad", copied.Steps[0].Failure.Message)
 	}
+	if copied.Steps[0].Failure.Ref != (RunRef{SessionID: "sess-1", RunID: "run-1"}) {
+		t.Errorf("cloned step failure Ref = %+v, want run-1", copied.Steps[0].Failure.Ref)
+	}
 	if copied.Transcript[0].Text != "hi" {
 		t.Errorf("cloned transcript text = %q, want hi", copied.Transcript[0].Text)
 	}
 	if copied.Failure.Message != "bad" {
 		t.Errorf("cloned run failure = %q, want bad", copied.Failure.Message)
+	}
+	if copied.Failure.Ref != (RunRef{SessionID: "sess-1", RunID: "run-1"}) {
+		t.Errorf("cloned run failure Ref = %+v, want run-1", copied.Failure.Ref)
 	}
 }
 

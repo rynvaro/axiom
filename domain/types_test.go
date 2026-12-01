@@ -198,7 +198,7 @@ func TestSessionSnapshotSerializationRoundTrip(t *testing.T) {
 				// the failed Run run-0, not to the later run-1 message.
 				Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-0"}, AfterMessageID: "msg-0",
 				Status:              domain.RunStatusFailed,
-				Failure:             &domain.RunError{Code: domain.ErrorInternal, Message: "boom"},
+				Failure:             &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-0"}, Code: domain.ErrorInternal, Message: "boom"},
 				IncompleteToolBatch: true,
 			},
 		},

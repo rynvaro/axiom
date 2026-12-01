@@ -151,7 +151,7 @@ func TestExternalConsumerCanUsePublicAPI(t *testing.T) {
 		Ref:      ref,
 		ModelRef: "fake",
 		Messages: []domain.Message{
-			{ID: "msg-sys", Role: domain.MessageRoleSystem, Text: "system"},
+			{ID: "msg-sys", RunID: ref.RunID, Role: domain.MessageRoleSystem, Text: "system"},
 			{ID: "msg-0", RunID: "run-0", Role: domain.MessageRoleUser, Text: "hi"},
 		},
 		Tools: []domain.ToolDefinition{
@@ -161,7 +161,7 @@ func TestExternalConsumerCanUsePublicAPI(t *testing.T) {
 			{
 				Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-0"}, AfterMessageID: "msg-0",
 				Status:  domain.RunStatusFailed,
-				Failure: &domain.RunError{Code: domain.ErrorInternal, Message: "boom"},
+				Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-0"}, Code: domain.ErrorInternal, Message: "boom"},
 			},
 		},
 	}

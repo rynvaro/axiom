@@ -75,6 +75,10 @@ func (t Type) Valid() bool {
 //   - run.completed: Result.
 //   - run.failed: Failure.
 //   - run.cancelled: Failure, the cancellation reason.
+//
+// Each event returned by Stream.Next is independently owned by the
+// consumer, including its pointer payloads; the stream must not mutate
+// a returned event or retain a mutable alias to it.
 type Event struct {
 	// Version is the event schema version.
 	Version uint16
@@ -117,7 +121,10 @@ type Event struct {
 // strictly increasing from 1 within the Run.
 type Stream interface {
 	// Next returns the next event of the Run, or an error as described
-	// above. A non-nil error means no usable event was returned.
+	// above. A non-nil error means no usable event was returned. Each
+	// event returned by Next is independently owned by the caller; the
+	// stream must not retain a mutable alias to a returned event or
+	// mutate it afterwards.
 	Next(ctx context.Context) (Event, error)
 	// Close explicitly closes the stream before it is exhausted. Close
 	// is idempotent and detaches only the consumer. After an explicit

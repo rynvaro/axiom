@@ -12,11 +12,14 @@ import (
 // the model never selects an executor directly.
 type Registry interface {
 	// Resolve returns the definition and executor for a registered tool
-	// name, or ok == false when the name is not registered.
+	// name, or ok == false when the name is not registered. The returned
+	// definition is a deep copy of the registered definition, including
+	// its InputSchema bytes; the caller owns it. The registry must not
+	// return an alias to its registered state.
 	Resolve(name string) (domain.ToolDefinition, Executor, bool)
 }
 
-// ToolExecutor executes one validated tool call. It returns the tool
+// Executor executes one validated tool call. It returns the tool
 // output text on success. On error it returns a non-nil error and the
 // returned text is ignored; the engine maps the error to a ToolResult,
 // see the error mapping in docs/spec.md. Returning ErrToolInvariant

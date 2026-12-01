@@ -321,8 +321,13 @@ type Step struct {
 //   - tool messages carry exactly one ToolResult: Text must be empty and
 //     ToolCalls must be empty. Tool output lives only in ToolResult.Text.
 //
-// Message identity is the RunID/MessageID pair. Messages never carry
-// secrets, contexts, channels, or live handles.
+// Message identity is the RunID/MessageID pair, scoped by the enclosing
+// Session: RunID is unique only within its Session, so a MessageID is
+// meaningful only together with its RunID and Session. The enclosing
+// scope is supplied by SessionSnapshot.ID, model.Request.Ref.SessionID,
+// or the enclosing RunSnapshot.Ref or Event.Ref as appropriate; a
+// detached Message must be accompanied by its enclosing RunRef.
+// Messages never carry secrets, contexts, channels, or live handles.
 type Message struct {
 	// ID is unique within its Run.
 	ID string

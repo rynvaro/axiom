@@ -191,7 +191,7 @@ func TestMessageValidate(t *testing.T) {
 			ID: "m6", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "step-1",
 			ToolResult: &domain.ToolResult{
 				ModelStepID: "step-1", CallID: "call-1",
-				Failure: &domain.RunError{Code: domain.ErrorTool, Message: "failed"},
+				Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed"},
 			},
 		},
 		{
@@ -200,7 +200,7 @@ func TestMessageValidate(t *testing.T) {
 			ID: "m8", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "step-1",
 			ToolResult: &domain.ToolResult{
 				ModelStepID: "step-1", CallID: "call-1",
-				Failure: &domain.RunError{Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-1"},
+				Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-1"},
 			},
 		},
 	}
@@ -226,9 +226,9 @@ func TestMessageValidate(t *testing.T) {
 		{"tool with text", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", Text: "2", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c"}}},
 		{"tool without result", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s"}},
 		{"tool step mismatch", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s1", ToolResult: &domain.ToolResult{ModelStepID: "s2", CallID: "c"}}},
-		{"tool error with text", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &domain.RunError{Code: domain.ErrorTool, Message: "failed"}}}},
-		{"tool unknown failure code", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Failure: &domain.RunError{Code: "bogus", Message: "failed"}}}},
-		{"tool failure call ID mismatch", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "call-1", Failure: &domain.RunError{Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-2"}}}},
+		{"tool error with text", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Text: "partial", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed"}}}},
+		{"tool unknown failure code", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "c", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: "bogus", Message: "failed"}}}},
+		{"tool failure call ID mismatch", domain.Message{ID: "m", RunID: "run-1", Role: domain.MessageRoleTool, ModelStepID: "s", ToolResult: &domain.ToolResult{ModelStepID: "s", CallID: "call-1", Failure: &domain.RunError{Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-1"}, Code: domain.ErrorTool, Message: "failed", ToolCallID: "call-2"}}}},
 	}
 	for _, c := range invalid {
 		if err := c.msg.Validate(); err == nil {

@@ -22,7 +22,10 @@ type RunHandle interface {
 	// The context governs only the wait; cancelling it does not cancel
 	// the Run, and its error is only for an interrupted wait. Wait
 	// returns a terminal RunResult as a value, including Failed and
-	// Cancelled, and may be called more than once.
+	// Cancelled, and may be called more than once. Wait returns an
+	// independent copy of the terminal result, including its pointer
+	// payloads; the caller owns it. The engine must not return an alias
+	// to its stored Run state.
 	Wait(ctx context.Context) (domain.RunResult, error)
 	// Cancel requests cancellation of the Run. It reports whether the
 	// cancellation request was accepted; acceptance does not guarantee
