@@ -23,7 +23,7 @@ ID 在其声明范围内唯一。启动时快照指令、工具定义、限制�
 
 Session 拥有已提交消息，Run 拥有执行进度和结果。同一 Session 最多一个活跃 Run，冲突返回 busy；不同 Session 可独立执行。不得隐式共享可变运行状态。
 
-跨越公开边界的值都是独立拥有的深拷贝：接收方拥有收到的值并可保留，发送方不得保留指向已发送内容的可变别名。引擎绝不能把冻结的 RunConfig 或已存储的 Session/Run 快照的别名暴露给适配器或调用方。这适用于引擎组装的 model.Request 各值、tool.Registry.Resolve 返回的 ToolDefinition、model.Stream.Next 与 event.Stream.Next 返回的事件、RunHandle.Wait 返回的 RunResult，以及 Store 返回的快照。Registry（#7）、事件流（#8）、引擎（#9）与 Store（#5）各自在其边界一侧实现拷贝；本契约先定下规则，让适配器与调用方在这些 Issue 落地前就能依赖它。
+跨越公开边界的可变数据值是独立拥有的深拷贝：双方不得共享可变别名。引擎绝不能把冻结的 RunConfig 或已存储的 Session/Run 快照的别名暴露给适配器或调用方。这适用于引擎组装的 model.Request 各值、tool.Registry.Resolve 返回的 ToolDefinition、model.Stream.Next 与 event.Stream.Next 返回的事件、RunHandle.Wait 返回的 RunResult，以及 Store 返回或接收的快照（Store 在保留输入快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的）。Live 接口句柄不适用本规则：model.Stream、event.Stream、tool.Executor 与 RunHandle 各有自己的生命周期契约，不会被拷贝。Registry.Resolve 返回的 ToolDefinition 是拷贝的数据值，与它一同返回的 Executor 是 live 句柄。Registry（#7）、事件流（#8）、引擎（#9）与 Store（#5）各自在其边界一侧实现拷贝；本契约先定下规则，让适配器与调用方在这些 Issue 落地前就能依赖它。
 
 消息角色不变量：system 和 user 消息只用文本；assistant 消息用文本和/或工具调用，绝不带工具结果；tool 消息恰好带一个工具结果且不带文本。工具输出只存在于工具结果中。无文本也无工具调用的 stop 响应属于协议错误，不是空消息。
 
@@ -49,7 +49,7 @@ store.Store.AbortRun(context, RunRef)
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
-BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。Store 在保留初始快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；在保留前深拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝，并在保留输入快照前深拷贝，绝不改调用方的输入。
 
 ## 3. 状态与阶段
 

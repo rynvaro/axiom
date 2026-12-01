@@ -13,8 +13,9 @@ type Commit struct {
 	// ExpectedRunRevision is the Run revision the commit was computed
 	// against. A mismatch rejects the commit.
 	ExpectedRunRevision uint64
-	// Next is the Run snapshot to store. It must not be shared with the
-	// caller afterwards; see Store.CommitRun.
+	// Next is the Run snapshot to store. The Store deep-copies it before
+	// retaining it and never mutates the caller's snapshot; the caller
+	// may reuse its original after the call. See Store.CommitRun.
 	Next domain.RunSnapshot
 }
 
@@ -32,6 +33,12 @@ type Commit struct {
 // domain.Clone methods; external implementers owe the same copy contract
 // themselves.
 //
+// The same rule applies to input snapshots: a Store deep-copies
+// BeginRun's initial snapshot and CommitRun's change.Next before
+// retaining them, and never mutates caller input; the caller may reuse
+// its original after the call. Returned snapshots are independently
+// owned by the caller.
+//
 // The Run revision changes on each commit; the Session has no revision.
 type Store interface {
 	// BeginRun is one atomic operation: create the Session if absent,
@@ -39,14 +46,18 @@ type Store interface {
 	// duplicate RunID within the same Session, record the Created Run (including the user
 	// message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. A shared Store
 	// must coordinate all callers, including multiple engine instances.
-	// Different Sessions may execute concurrently.
+	// Different Sessions may execute concurrently. The Store deep-copies
+	// initial before retaining it and never mutates it; the caller may
+	// reuse its original after the call.
 	BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error)
 	// CommitRun applies one revision-checked atomic commit and returns
 	// the stored Run snapshot afterwards. It checks identity, the
 	// active reservation, and the expected Run revision; a mismatch
-	// rejects the commit with a storage error. It copies the supplied
-	// complete next snapshot and increments the Run revision; a terminal
-	// commit also releases the reservation atomically. Terminal
+	// rejects the commit with a storage error. It deep-copies the supplied
+	// complete next snapshot before retaining it, never mutates the
+	// caller's snapshot, and increments the Run revision; the caller may
+	// reuse its original after the call. A terminal commit also releases
+	// the reservation atomically. Terminal
 	// publication happens in the same transaction: on Completed the
 	// entire validated transcript is appended to Session history, and
 	// on Failed or Cancelled the frozen failure history policy is
