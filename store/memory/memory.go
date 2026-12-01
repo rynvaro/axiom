@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rynvaro/axiom/domain"
@@ -44,9 +45,10 @@ func New() store.Store {
 // mutating anything. All state changes for one Session happen under
 // that Session's lock, which is the linearization point of each
 // operation: BeginRun admits, CommitRun applies, and AbortRun releases,
-// each atomically. Copying and validation happen outside the entry lock
-// where safe; cancellation, identity, reservation, and revision are
-// rechecked at the mutation boundary, after the lock is acquired.
+// each atomically. Copying, validation, and terminal-publication
+// preparation happen outside the entry lock where safe; cancellation,
+// identity, reservation, and revision are rechecked at the mutation
+// boundary, after the lock is acquired.
 type Store struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry
@@ -64,11 +66,22 @@ type sessionEntry struct {
 	id      string
 	lock    *seqLock
 	session domain.SessionSnapshot
-	runs    map[string]domain.RunSnapshot
+	runs    map[string]storedRun
 }
 
 func newSessionEntry(id string) *sessionEntry {
-	return &sessionEntry{id: id, lock: newSeqLock(), runs: make(map[string]domain.RunSnapshot)}
+	return &sessionEntry{id: id, lock: newSeqLock(), runs: make(map[string]storedRun)}
+}
+
+// storedRun is one stored Run: its snapshot and the initial transcript
+// admitted with it. The initial transcript is frozen: CommitRun must
+// preserve it as a prefix of every committed transcript, so the
+// recorded user input can never be rewritten or removed. The initial
+// transcript shares its backing array with the stored snapshot's
+// transcript; neither is ever mutated in place.
+type storedRun struct {
+	snapshot domain.RunSnapshot
+	initial  []domain.Message
 }
 
 // seqLock is a FIFO mutual-exclusion lock whose acquisition honors ctx.
@@ -76,12 +89,15 @@ func newSessionEntry(id string) *sessionEntry {
 // snapshot value, and deep-copy outside the lock, which is safe because
 // stored snapshots are never mutated in place.
 type seqLock struct {
-	ch chan struct{}
+	ch      chan struct{}
+	waiting atomic.Int32
 }
 
 func newSeqLock() *seqLock { return &seqLock{ch: make(chan struct{}, 1)} }
 
 func (l *seqLock) lock(ctx context.Context) error {
+	l.waiting.Add(1)
+	defer l.waiting.Add(-1)
 	select {
 	case l.ch <- struct{}{}:
 		return nil
@@ -91,6 +107,17 @@ func (l *seqLock) lock(ctx context.Context) error {
 }
 
 func (l *seqLock) unlock() { <-l.ch }
+
+// waiters reports how many callers are currently waiting to acquire
+// the lock. It exists for tests that must confirm a caller has entered
+// the wait path before cancelling it.
+func (l *seqLock) waiters() int32 { return l.waiting.Load() }
+
+// beginRunPrePublishHook runs, when set, in BeginRun's fresh-entry
+// path after the index lock is acquired and before the cancellation
+// recheck and publication. It exists only for tests that must cancel
+// exactly at the publication boundary; it is nil in production.
+var beginRunPrePublishHook func()
 
 // BeginRun reserves a Session for a new Run and records the initial
 // Run snapshot. It creates the Session if absent, verifies the AgentID
@@ -148,6 +175,19 @@ func (s *Store) BeginRun(ctx context.Context, initial domain.RunSnapshot) (domai
 			s.mu.Unlock()
 			fresh.lock.unlock()
 			continue
+		}
+		// Recheck cancellation immediately before publishing: the
+		// fresh lock can be acquired even when ctx.Done() is ready,
+		// and the caller may have been cancelled while waiting for
+		// the index lock. A cancelled publication leaves nothing
+		// behind.
+		if beginRunPrePublishHook != nil {
+			beginRunPrePublishHook()
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			fresh.lock.unlock()
+			return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
 		}
 		s.sessions[initial.Ref.SessionID] = fresh
 		s.mu.Unlock()
@@ -216,22 +256,27 @@ func (s *Store) admit(entry *sessionEntry, initial domain.RunSnapshot) (domain.S
 	session.AgentID = initial.Config.AgentID
 	session.ActiveRunID = initial.Ref.RunID
 	entry.session = session
-	entry.runs[initial.Ref.RunID] = run
+	entry.runs[initial.Ref.RunID] = storedRun{snapshot: run, initial: initial.Transcript}
 	return session.Clone(), run.Clone(), nil
 }
 
 // CommitRun applies one revision-checked atomic commit and returns the
 // stored Run snapshot afterwards. It checks identity, the active
-// reservation, the expected Run revision, and that the committed
-// RunConfig equals the frozen one recorded at admission; a mismatch
-// rejects the commit with a storage error, as does a commit to an
-// already terminal Run or a Run without an active reservation. It
+// reservation, the expected Run revision, that the committed RunConfig
+// equals the frozen one recorded at admission, and that the committed
+// transcript preserves the admitted initial transcript prefix; a
+// mismatch rejects the commit with a storage error, as does a commit to
+// an already terminal Run or a Run without an active reservation. It
 // deep-copies the supplied complete next snapshot and increments the
 // Run revision; a terminal commit also publishes history and releases
 // the reservation atomically, using store.TerminalHistory for the
-// publication rules. No partial commits on error. The Store does not
-// validate the engine's lifecycle transitions; that is the engine's
-// job.
+// publication rules. The terminal publication is prepared from the
+// private next snapshot before the Session lock is acquired, so the
+// O(transcript) validation and copy do not block other operations on
+// the Session; a preparation error is reported only after the state
+// checks, so a stale revision or other state error takes precedence.
+// No partial commits on error. The Store does not validate the
+// engine's lifecycle transitions; that is the engine's job.
 func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RunSnapshot{}, err
@@ -249,6 +294,16 @@ func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunS
 	if entry == nil {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
 	}
+	// Precompute the terminal publication from the private next
+	// snapshot before acquiring the entry lock: TerminalHistory reads
+	// only the Run, so the O(transcript) validation and copy do not
+	// block other operations on the Session.
+	var published []domain.Message
+	var notice *domain.RunFailureNotice
+	var prepErr error
+	if next.Status.IsTerminal() {
+		published, notice, prepErr = store.TerminalHistory(next)
+	}
 	if err := entry.lock.lock(ctx); err != nil {
 		return domain.RunSnapshot{}, err
 	}
@@ -256,47 +311,105 @@ func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunS
 	if err := ctx.Err(); err != nil {
 		return domain.RunSnapshot{}, err
 	}
-	return s.commit(entry, change.ExpectedRunRevision, next)
+	return s.commit(entry, change.ExpectedRunRevision, next, published, notice, prepErr)
 }
 
 // commit applies a copied next snapshot to its Session entry. The
 // caller must hold the entry lock. It rechecks identity, reservation,
-// revision, and the frozen RunConfig at the mutation boundary, then
-// mutates; on error it mutates nothing.
-func (s *Store) commit(entry *sessionEntry, expected uint64, next domain.RunSnapshot) (domain.RunSnapshot, error) {
+// revision, the frozen RunConfig, and the admitted initial transcript
+// prefix at the mutation boundary, then mutates; on error it mutates
+// nothing. A terminal-publication preparation error is reported only
+// after those state checks, so a stale revision or other state error
+// takes precedence.
+func (s *Store) commit(entry *sessionEntry, expected uint64, next domain.RunSnapshot, published []domain.Message, notice *domain.RunFailureNotice, prepErr error) (domain.RunSnapshot, error) {
 	stored, exists := entry.runs[next.Ref.RunID]
 	if !exists {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Run not found"}
 	}
-	if stored.Status.IsTerminal() {
+	if stored.snapshot.Status.IsTerminal() {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: Run is already terminal"}
 	}
 	if entry.session.ActiveRunID != next.Ref.RunID {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: no active reservation for this Run"}
 	}
-	if expected != stored.Revision {
+	if expected != stored.snapshot.Revision {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: Run revision mismatch"}
 	}
-	if !configsEqual(next.Config, stored.Config) {
+	if !configsEqual(next.Config, stored.snapshot.Config) {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: RunConfig is frozen and must not change"}
 	}
+	if !hasInitialPrefix(stored.initial, next.Transcript) {
+		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorStorage, Message: "store: CommitRun must preserve the admitted input"}
+	}
+	if next.Status.IsTerminal() && prepErr != nil {
+		return domain.RunSnapshot{}, prepErr
+	}
 	committed := next
-	committed.Revision = stored.Revision + 1
+	committed.Revision = stored.snapshot.Revision + 1
 	if committed.Status.IsTerminal() {
-		messages, notice, err := store.TerminalHistory(committed)
-		if err != nil {
-			return domain.RunSnapshot{}, err
-		}
 		session := entry.session
-		session.History = appendPublished(session.History, messages)
+		session.History = appendPublished(session.History, published)
 		if notice != nil {
 			session.FailureNotices = appendNotice(session.FailureNotices, *notice)
 		}
 		session.ActiveRunID = ""
 		entry.session = session
 	}
-	entry.runs[next.Ref.RunID] = committed
+	entry.runs[next.Ref.RunID] = storedRun{snapshot: committed, initial: stored.initial}
 	return committed.Clone(), nil
+}
+
+// hasInitialPrefix reports whether transcript starts with the admitted
+// initial transcript, message for message. A Run's transcript only
+// grows by appending; the recorded input is never rewritten or
+// removed.
+func hasInitialPrefix(initial, transcript []domain.Message) bool {
+	if len(transcript) < len(initial) {
+		return false
+	}
+	for i := range initial {
+		if !messagesEqual(initial[i], transcript[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// messagesEqual reports whether two messages are the same recorded
+// message: the same ID, Run, role, text, step, calls, and result,
+// including a tool result's failure. A nil tool result differs from a
+// present one; nil and empty tool calls are equal when both have none.
+func messagesEqual(a, b domain.Message) bool {
+	if a.ID != b.ID || a.RunID != b.RunID || a.Role != b.Role || a.Text != b.Text || a.ModelStepID != b.ModelStepID {
+		return false
+	}
+	if len(a.ToolCalls) != len(b.ToolCalls) {
+		return false
+	}
+	for i := range a.ToolCalls {
+		if a.ToolCalls[i].ID != b.ToolCalls[i].ID || a.ToolCalls[i].Name != b.ToolCalls[i].Name || a.ToolCalls[i].Arguments != b.ToolCalls[i].Arguments {
+			return false
+		}
+	}
+	if (a.ToolResult == nil) != (b.ToolResult == nil) {
+		return false
+	}
+	if a.ToolResult != nil {
+		ar, br := a.ToolResult, b.ToolResult
+		if ar.ModelStepID != br.ModelStepID || ar.CallID != br.CallID || ar.Text != br.Text {
+			return false
+		}
+		if (ar.Failure == nil) != (br.Failure == nil) {
+			return false
+		}
+		if ar.Failure != nil {
+			af, bf := ar.Failure, br.Failure
+			if af.Code != bf.Code || af.Message != bf.Message || af.Ref != bf.Ref || af.StepID != bf.StepID || af.ToolCallID != bf.ToolCallID {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // configsEqual reports whether two RunConfigs are the same frozen
@@ -360,7 +473,7 @@ func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnaps
 	}
 	// The stored snapshot is never mutated in place, so deep-copying
 	// outside the lock is safe.
-	return stored.Clone(), nil
+	return stored.snapshot.Clone(), nil
 }
 
 // LoadSession returns a copy of the stored snapshot of a Session.

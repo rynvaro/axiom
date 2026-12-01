@@ -69,10 +69,12 @@ func TerminalHistory(run domain.RunSnapshot) (messages []domain.Message, notice 
 // retained only when every call has exactly one result in the whole
 // transcript, positioned after its call, and the results are the
 // consecutive messages immediately following the assistant message,
-// one result per call, in any order. A dangling or unrelated tool
-// result, a duplicate result, a result that does not follow its call,
-// or any other malformed entry ends the prefix, and everything after
-// it is excluded.
+// one result per call, in declared call order. Message IDs are unique
+// within the Run: a repeated ID ends the prefix, and a repeated ID
+// inside a tool-call batch excludes the whole batch. A dangling or
+// unrelated tool result, a duplicate result, a result that does not
+// follow its call, or any other malformed entry ends the prefix, and
+// everything after it is excluded.
 //
 // incomplete is true when the omitted remainder contains tool activity:
 // omitted tool calls may already have had external effects, and no
@@ -99,6 +101,11 @@ func scanTranscript(transcript []domain.Message, runID string) (prefix []domain.
 			results[key] = append(results[key], i)
 		}
 	}
+	// Message IDs are unique within the Run: a repeated ID ends the
+	// prefix, and a repeated ID inside a tool-call batch excludes the
+	// whole batch. Reuse of the same ID in another Run is unaffected,
+	// because the scan only ever sees this Run's transcript.
+	seenIDs := make(map[string]bool, len(transcript))
 	for i := 0; i < len(transcript); i++ {
 		msg := transcript[i]
 		if msg.RunID != runID {
@@ -107,31 +114,36 @@ func scanTranscript(transcript []domain.Message, runID string) (prefix []domain.
 		if err := msg.Validate(); err != nil {
 			return truncate(i, fmt.Sprintf("message %q is invalid: %v", msg.ID, err))
 		}
+		if seenIDs[msg.ID] {
+			return truncate(i, fmt.Sprintf("message ID %q is repeated in this Run", msg.ID))
+		}
 		switch msg.Role {
 		case domain.MessageRoleUser:
 			prefix = append(prefix, msg)
+			seenIDs[msg.ID] = true
 		case domain.MessageRoleAssistant:
 			if len(msg.ToolCalls) == 0 {
 				prefix = append(prefix, msg)
+				seenIDs[msg.ID] = true
 				continue
 			}
-			calls := make(map[string]bool, len(msg.ToolCalls))
 			for _, call := range msg.ToolCalls {
-				calls[call.ID] = true
 				positions, ok := results[resultKey{msg.ModelStepID, call.ID}]
 				if !ok || len(positions) != 1 || positions[0] <= i {
 					return truncate(i, fmt.Sprintf("tool call %q has no single result after its call", call.ID))
 				}
 			}
 			// The results must also be the consecutive messages
-			// immediately following this one: an interleaved or
-			// unrelated result means the batch is not cleanly
+			// immediately following this one, in declared call
+			// order: the result at position i+1+k answers
+			// msg.ToolCalls[k]. An interleaved, unrelated, or
+			// out-of-order result means the batch is not cleanly
 			// correlated, and nothing from it is published.
 			end := i + 1 + len(msg.ToolCalls)
 			if end > len(transcript) {
 				return truncate(i, fmt.Sprintf("tool-call batch of message %q has no complete set of results", msg.ID))
 			}
-			seen := make(map[string]bool, len(msg.ToolCalls))
+			seenIDs[msg.ID] = true
 			for j := i + 1; j < end; j++ {
 				next := transcript[j]
 				if next.RunID != runID {
@@ -140,22 +152,19 @@ func scanTranscript(transcript []domain.Message, runID string) (prefix []domain.
 				if err := next.Validate(); err != nil {
 					return truncate(i, fmt.Sprintf("tool result %q is invalid: %v", next.ID, err))
 				}
-				if next.Role != domain.MessageRoleTool || next.ToolResult == nil || next.ToolResult.ModelStepID != msg.ModelStepID {
-					return truncate(i, fmt.Sprintf("tool-call batch of message %q has no complete set of results", msg.ID))
+				call := msg.ToolCalls[j-i-1]
+				if next.Role != domain.MessageRoleTool || next.ToolResult == nil || next.ToolResult.ModelStepID != msg.ModelStepID || next.ToolResult.CallID != call.ID {
+					return truncate(i, fmt.Sprintf("tool-call batch of message %q has no complete set of results in declared order", msg.ID))
 				}
-				if !calls[next.ToolResult.CallID] {
-					return truncate(i, fmt.Sprintf("tool result %q does not answer a call of message %q", next.ID, msg.ID))
+				if seenIDs[next.ID] {
+					return truncate(i, fmt.Sprintf("tool result %q repeats a Message ID in this Run", next.ID))
 				}
-				if seen[next.ToolResult.CallID] {
-					return truncate(i, fmt.Sprintf("tool call %q has more than one result", next.ToolResult.CallID))
-				}
-				seen[next.ToolResult.CallID] = true
-			}
-			if len(seen) != len(msg.ToolCalls) {
-				return truncate(i, fmt.Sprintf("tool-call batch of message %q has no complete set of results", msg.ID))
 			}
 			prefix = append(prefix, msg)
 			prefix = append(prefix, transcript[i+1:end]...)
+			for j := i + 1; j < end; j++ {
+				seenIDs[transcript[j].ID] = true
+			}
 			i = end - 1
 		default:
 			// A tool message outside its batch, or any other role,

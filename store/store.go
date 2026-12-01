@@ -58,9 +58,11 @@ type Store interface {
 	BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error)
 	// CommitRun applies one revision-checked atomic commit and returns
 	// the stored Run snapshot afterwards. It checks identity, the
-	// active reservation, the expected Run revision, and that the
-	// committed RunConfig equals the frozen one recorded at admission;
-	// a mismatch rejects the commit with a storage error. It deep-copies the supplied
+	// active reservation, the expected Run revision, that the
+	// committed RunConfig equals the frozen one recorded at admission,
+	// and that the committed transcript preserves the admitted initial
+	// transcript prefix; a mismatch rejects the commit with a storage
+	// error. It deep-copies the supplied
 	// complete next snapshot before retaining it, never mutates the
 	// caller's snapshot, and increments the Run revision; the caller may
 	// reuse its original after the call. A terminal commit also releases

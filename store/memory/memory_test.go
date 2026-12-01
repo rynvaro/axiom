@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -331,7 +332,16 @@ func TestMemoryStoreCancellationWhileWaiting(t *testing.T) {
 		_, _, err := st.BeginRun(cctx, newRun("sess-a", "run-2", domain.RunStatusCreated, []domain.Message{userMsg("m1", "run-2")}))
 		done <- err
 	}()
-	time.Sleep(10 * time.Millisecond)
+	// Wait until the caller has entered the lock wait path, then
+	// cancel: no sleep, the test proceeds only after observing the
+	// waiter, so the cancellation provably lands while it waits.
+	deadline := time.Now().Add(5 * time.Second)
+	for entry.lock.waiters() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the second BeginRun never entered the lock wait path")
+		}
+		runtime.Gosched()
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -350,6 +360,49 @@ func TestMemoryStoreCancellationWhileWaiting(t *testing.T) {
 	loaded, err := st.LoadRun(ctx, domain.RunRef{SessionID: "sess-a", RunID: "run-1"})
 	if err != nil || loaded.Revision != 1 {
 		t.Errorf("original Run changed by the cancelled call: %+v / %v", loaded, err)
+	}
+}
+
+func TestMemoryStoreFirstCreationCancellation(t *testing.T) {
+	ctx := context.Background()
+	st := New().(*Store)
+	// Hold the index lock so the fresh-entry path blocks before the
+	// publication boundary. The hook parks the caller exactly at the
+	// boundary, so the cancellation provably lands after the fresh
+	// lock was acquired and before publication: no timing, no coin
+	// flip on which select branch the lock takes.
+	st.mu.Lock()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	beginRunPrePublishHook = func() {
+		close(entered)
+		<-release
+	}
+	defer func() { beginRunPrePublishHook = nil }()
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := st.BeginRun(cctx, newRun("sess-1", "run-1", domain.RunStatusCreated, []domain.Message{userMsg("m1", "run-1")}))
+		done <- err
+	}()
+	st.mu.Unlock()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first creation never reached the publication boundary")
+	}
+	cancel()
+	close(release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled first creation did not return")
+	}
+	if _, err := st.LoadSession(ctx, "sess-1"); err == nil {
+		t.Error("cancelled first creation published a Session")
 	}
 }
 
@@ -428,10 +481,76 @@ func TestMemoryStoreCommitRunFrozenConfig(t *testing.T) {
 	}
 }
 
+func TestMemoryStoreCommitRunPreservesAdmittedInput(t *testing.T) {
+	ctx := context.Background()
+	st := New()
+	// Admit a Run whose initial transcript has two messages: the user
+	// input and one assistant reply. Both are frozen.
+	initial := newRun("sess-1", "run-1", domain.RunStatusCreated, []domain.Message{
+		userMsg("m1", "run-1"),
+		assistantTextMsg("m2", "run-1", "step-1"),
+	})
+	if _, _, err := st.BeginRun(ctx, initial); err != nil {
+		t.Fatalf("BeginRun should not fail: %v", err)
+	}
+	cases := []struct {
+		name string
+		mut  func(*domain.RunSnapshot)
+	}{
+		{"changed text", func(r *domain.RunSnapshot) { r.Transcript[0].Text = "different" }},
+		{"changed ID", func(r *domain.RunSnapshot) { r.Transcript[0].ID = "m9" }},
+		{"changed later initial message", func(r *domain.RunSnapshot) { r.Transcript[1].Text = "different" }},
+		{"removed first message", func(r *domain.RunSnapshot) { r.Transcript = r.Transcript[1:] }},
+		{"empty transcript", func(r *domain.RunSnapshot) { r.Transcript = nil }},
+	}
+	for _, c := range cases {
+		next := newRun("sess-1", "run-1", domain.RunStatusRunning, []domain.Message{
+			userMsg("m1", "run-1"),
+			assistantTextMsg("m2", "run-1", "step-1"),
+			assistantTextMsg("m3", "run-1", "step-2"),
+		})
+		c.mut(&next)
+		if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: next}); err == nil {
+			t.Errorf("%s: expected an error", c.name)
+		} else if runCode(t, err) != domain.ErrorStorage {
+			t.Errorf("%s: error code = %s, want storage_error", c.name, runCode(t, err))
+		}
+	}
+	// Nothing changed: revision, reservation, and history are intact,
+	// and a commit preserving the admitted input still succeeds.
+	loaded, err := st.LoadRun(ctx, domain.RunRef{SessionID: "sess-1", RunID: "run-1"})
+	if err != nil || loaded.Revision != 1 {
+		t.Errorf("rejected commits mutated state: %+v / %v", loaded, err)
+	}
+	sess, err := st.LoadSession(ctx, "sess-1")
+	if err != nil || sess.ActiveRunID != "run-1" || len(sess.History) != 0 {
+		t.Errorf("rejected commits changed the Session: %+v / %v", sess, err)
+	}
+	next := newRun("sess-1", "run-1", domain.RunStatusRunning, []domain.Message{
+		userMsg("m1", "run-1"),
+		assistantTextMsg("m2", "run-1", "step-1"),
+		assistantTextMsg("m3", "run-1", "step-2"),
+	})
+	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: next}); err != nil {
+		t.Errorf("a commit preserving the admitted input should succeed: %v", err)
+	}
+}
+
 func TestMemoryStoreSameRevisionTerminalCommits(t *testing.T) {
 	ctx := context.Background()
 	st := New()
+	// Seed a completed prior Run: the race must append exactly one
+	// winning transcript after this history.
 	mustBeginRun(t, st, "sess-1", "run-1")
+	prior := newRun("sess-1", "run-1", domain.RunStatusCompleted, []domain.Message{
+		userMsg("m1", "run-1"),
+		assistantTextMsg("m2", "run-1", "step-1"),
+	})
+	prior.FinalMessageID = "m2"
+	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: prior}); err != nil {
+		t.Fatalf("prior Run terminal commit should not fail: %v", err)
+	}
+	mustBeginRun(t, st, "sess-1", "run-2")
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	results := make([]error, 2)
@@ -440,14 +559,17 @@ func TestMemoryStoreSameRevisionTerminalCommits(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			next := newRun("sess-1", "run-1", domain.RunStatusCompleted, []domain.Message{
-				userMsg("m1", "run-1"),
-				assistantTextMsg("m2", "run-1", "step-1"),
-			})
-			next.Transcript[1].Text = "winner"
+			// The two racers differ in the second message ID, so the
+			// published history shows exactly which one won.
+			secondID := "m2a"
 			if i == 1 {
-				next.Transcript[1].Text = "loser"
+				secondID = "m2b"
 			}
+			next := newRun("sess-1", "run-2", domain.RunStatusCompleted, []domain.Message{
+				userMsg("m1", "run-2"),
+				assistantTextMsg(secondID, "run-2", "step-1"),
+			})
+			next.FinalMessageID = secondID
 			_, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: next})
 			results[i] = err
 		}(i)
@@ -465,12 +587,38 @@ func TestMemoryStoreSameRevisionTerminalCommits(t *testing.T) {
 	if succeeded != 1 {
 		t.Errorf("succeeded = %d, want 1", succeeded)
 	}
-	loaded, err := st.LoadRun(ctx, domain.RunRef{SessionID: "sess-1", RunID: "run-1"})
+	loaded, err := st.LoadRun(ctx, domain.RunRef{SessionID: "sess-1", RunID: "run-2"})
 	if err != nil {
 		t.Fatalf("LoadRun should not fail: %v", err)
 	}
 	if loaded.Revision != 2 || !loaded.Status.IsTerminal() {
 		t.Errorf("stored Run = %+v, want one terminal commit at revision 2", loaded)
+	}
+	// Exactly one winning transcript appended after the prior history:
+	// the prior [m1 m2] plus one [m1 m2a|m2b], no duplicates, and the
+	// published suffix agrees with the stored Run.
+	sess, err := st.LoadSession(ctx, "sess-1")
+	if err != nil {
+		t.Fatalf("LoadSession should not fail: %v", err)
+	}
+	if sess.ActiveRunID != "" {
+		t.Errorf("reservation should be released, got %q", sess.ActiveRunID)
+	}
+	if got := messageIDs(sess.History); len(got) != 4 {
+		t.Errorf("history = %v, want 4 messages (prior 2 + winner 2)", got)
+	} else {
+		if got[0] != "m1" || got[1] != "m2" {
+			t.Errorf("history prefix = %v, want the prior Run's [m1 m2]", got[:2])
+		}
+		if got[2] != "m1" || (got[3] != "m2a" && got[3] != "m2b") {
+			t.Errorf("history suffix = %v, want the winner's [m1 m2a|m2b]", got[2:])
+		}
+		if got[3] != loaded.Transcript[1].ID {
+			t.Errorf("published history suffix %v disagrees with the stored Run %v", got[2:], messageIDs(loaded.Transcript))
+		}
+	}
+	if len(sess.FailureNotices) != 0 {
+		t.Errorf("completed Runs should publish no notices, got %d", len(sess.FailureNotices))
 	}
 }
 
@@ -591,11 +739,17 @@ func TestMemoryStoreCrossRunNoticeAnchor(t *testing.T) {
 	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: next}); err != nil {
 		t.Fatalf("Run 1 terminal commit should not fail: %v", err)
 	}
-	// Run 2 fails under Retain with an empty prefix: its notice must
-	// anchor to nothing, never to Run 1's message.
-	mustBeginRunPolicy(t, st, "sess-1", "run-2", domain.FailureHistoryRetain)
+	// Run 2 fails under Retain: its admitted input is its own user
+	// message m9, and the following batch is incomplete, so the prefix
+	// is [m9] and the notice anchors at m9 — never at Run 1's m1.
+	initial2 := newRun("sess-1", "run-2", domain.RunStatusCreated, []domain.Message{userMsg("m9", "run-2")})
+	initial2.Config.FailureHistoryPolicy = domain.FailureHistoryRetain
+	if _, _, err := st.BeginRun(ctx, initial2); err != nil {
+		t.Fatalf("BeginRun run-2 should not fail: %v", err)
+	}
 	next2 := retainRun("sess-1", "run-2", domain.RunStatusFailed, []domain.Message{
-		assistantCallsMsg("m1", "run-2", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}}),
+		userMsg("m9", "run-2"),
+		assistantCallsMsg("m2", "run-2", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}}),
 	})
 	next2.Failure = &domain.RunError{Code: domain.ErrorModel, Message: "boom"}
 	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: next2}); err != nil {
@@ -605,17 +759,44 @@ func TestMemoryStoreCrossRunNoticeAnchor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSession should not fail: %v", err)
 	}
-	if got := messageIDs(sess.History); len(got) != 1 || got[0] != "m1" {
-		t.Errorf("history = %v, want Run 1's [m1] only", got)
+	if got := messageIDs(sess.History); len(got) != 2 || got[0] != "m1" || got[1] != "m9" {
+		t.Errorf("history = %v, want Run 1's [m1] plus Run 2's [m9]", got)
 	}
 	if len(sess.FailureNotices) != 1 {
 		t.Fatalf("want exactly 1 failure notice, got %d", len(sess.FailureNotices))
 	}
-	if sess.FailureNotices[0].AfterMessageID != "" {
-		t.Errorf("notice AfterMessageID = %q, want empty (Run 2 retained nothing)", sess.FailureNotices[0].AfterMessageID)
+	if sess.FailureNotices[0].AfterMessageID != "m9" {
+		t.Errorf("notice AfterMessageID = %q, want m9 (Run 2's own retained message)", sess.FailureNotices[0].AfterMessageID)
 	}
 	if sess.FailureNotices[0].Ref.RunID != "run-2" {
 		t.Errorf("notice Ref = %+v, want run-2", sess.FailureNotices[0].Ref)
+	}
+}
+
+func TestMemoryStoreMessageIDReuseAcrossRuns(t *testing.T) {
+	ctx := context.Background()
+	st := New()
+	// The same Message ID in different Runs is valid: IDs are unique
+	// within a Run, not across Runs or Sessions.
+	mustBeginRun(t, st, "sess-a", "run-1")
+	nextA := newRun("sess-a", "run-1", domain.RunStatusCompleted, []domain.Message{userMsg("m1", "run-1")})
+	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: nextA}); err != nil {
+		t.Fatalf("sess-a terminal commit should not fail: %v", err)
+	}
+	mustBeginRun(t, st, "sess-b", "run-1")
+	nextB := newRun("sess-b", "run-1", domain.RunStatusCompleted, []domain.Message{userMsg("m1", "run-1")})
+	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: nextB}); err != nil {
+		t.Fatalf("sess-b terminal commit should not fail: %v", err)
+	}
+	// The same Session, a later Run: the ID is reused again.
+	mustBeginRun(t, st, "sess-a", "run-2")
+	nextA2 := newRun("sess-a", "run-2", domain.RunStatusCompleted, []domain.Message{userMsg("m1", "run-2")})
+	if _, err := st.CommitRun(ctx, store.Commit{ExpectedRunRevision: 1, Next: nextA2}); err != nil {
+		t.Fatalf("sess-a run-2 terminal commit should not fail: %v", err)
+	}
+	sess, err := st.LoadSession(ctx, "sess-a")
+	if err != nil || len(sess.History) != 2 {
+		t.Errorf("sess-a history = %+v / %v, want two published m1 messages", sess, err)
 	}
 }
 

@@ -102,6 +102,21 @@ func TestTerminalHistoryCompletedRejectsInvalidTranscript(t *testing.T) {
 			assistantCallsMsg("m2", "run-1", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}}),
 			toolMsg("m3", "run-1", "step-1", "c9", "2"),
 		}},
+		{"reversed tool results", []domain.Message{
+			userMsg("m1", "run-1"),
+			assistantCallsMsg("m2", "run-1", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}, {ID: "c2", Name: "calculator"}}),
+			toolMsg("m3", "run-1", "step-1", "c2", "3"),
+			toolMsg("m4", "run-1", "step-1", "c1", "2"),
+		}},
+		{"duplicate message ID", []domain.Message{
+			userMsg("m1", "run-1"),
+			assistantTextMsg("m1", "run-1", "step-1"),
+		}},
+		{"duplicate message ID inside a tool batch", []domain.Message{
+			userMsg("m1", "run-1"),
+			assistantCallsMsg("m2", "run-1", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}}),
+			toolMsg("m1", "run-1", "step-1", "c1", "2"),
+		}},
 	}
 	for _, c := range cases {
 		if _, _, err := TerminalHistory(historyRun(domain.RunStatusCompleted, domain.FailureHistoryIsolate, c.transcript)); err == nil {
@@ -237,6 +252,34 @@ func TestTerminalHistoryRetainPrefixCases(t *testing.T) {
 				toolMsg("m3", "run-1", "step-1", "c1", "2"),
 				assistantTextMsg("m4", "run-1", "step-2"),
 				toolMsg("m5", "run-1", "step-1", "c2", "3"),
+			},
+			[]string{"m1"}, "m1", true,
+		},
+		{
+			"reversed tool results exclude the batch",
+			[]domain.Message{
+				userMsg("m1", "run-1"),
+				assistantCallsMsg("m2", "run-1", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}, {ID: "c2", Name: "calculator"}}),
+				toolMsg("m3", "run-1", "step-1", "c2", "3"),
+				toolMsg("m4", "run-1", "step-1", "c1", "2"),
+			},
+			[]string{"m1"}, "m1", true,
+		},
+		{
+			"duplicate message ID truncates the prefix",
+			[]domain.Message{
+				userMsg("m1", "run-1"),
+				assistantTextMsg("m1", "run-1", "step-1"),
+				assistantTextMsg("m3", "run-1", "step-2"),
+			},
+			[]string{"m1"}, "m1", false,
+		},
+		{
+			"duplicate message ID inside a tool batch excludes the batch",
+			[]domain.Message{
+				userMsg("m1", "run-1"),
+				assistantCallsMsg("m2", "run-1", "step-1", []domain.ToolCall{{ID: "c1", Name: "calculator"}}),
+				toolMsg("m1", "run-1", "step-1", "c1", "2"),
 			},
 			[]string{"m1"}, "m1", true,
 		},

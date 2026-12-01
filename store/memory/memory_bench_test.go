@@ -74,7 +74,7 @@ func BenchmarkMemoryStoreLoadSession(b *testing.B) {
 	st := New().(*Store)
 	transcript := make([]domain.Message, 0, 100)
 	for i := 0; i < 100; i++ {
-		transcript = append(transcript, userMsg(fmt.Sprintf("m%d", i), "run-1"))
+		transcript = append(transcript, userMsg(fmt.Sprintf("m%d", i+1), "run-1"))
 	}
 	if _, _, err := st.BeginRun(ctx, newRun("sess-1", "run-1", domain.RunStatusCreated, []domain.Message{userMsg("m1", "run-1")})); err != nil {
 		b.Fatalf("BeginRun should not fail: %v", err)
@@ -98,7 +98,7 @@ func BenchmarkMemoryStoreLoadRun(b *testing.B) {
 	st := New().(*Store)
 	transcript := make([]domain.Message, 0, 100)
 	for i := 0; i < 100; i++ {
-		transcript = append(transcript, userMsg(fmt.Sprintf("m%d", i), "run-1"))
+		transcript = append(transcript, userMsg(fmt.Sprintf("m%d", i+1), "run-1"))
 	}
 	if _, _, err := st.BeginRun(ctx, newRun("sess-1", "run-1", domain.RunStatusCreated, []domain.Message{userMsg("m1", "run-1")})); err != nil {
 		b.Fatalf("BeginRun should not fail: %v", err)
