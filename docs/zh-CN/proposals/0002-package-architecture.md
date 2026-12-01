@@ -110,9 +110,11 @@ graph TD
 
 箭头表示**导入/依赖**，而不是执行流。如果遵循上述边界，依赖图天然无环。不要使用别名或回调仅仅为了隐藏循环。如果独立的内部执行包只增加间接层而没有收益，根包可以先直接实现执行逻辑。如果委托 internal/execution，该内部包可以返回自己的具体 Handle，以结构化接口实现根包 RunHandle；不得导入根包。不要仅为跨包桥接而重复定义 RunHandle 接口。
 
+`model` 和 `tool` 是有意设置的公共扩展点，即使当前仓库内只有 engine 导入它们。外部模型供应商和工具适配器应依赖这些窄契约及 `domain`，而不是导入根 Kernel 包并因此依赖面向组装的根 API。它们是普通 Go 接口包，不是插件加载器，也不承诺工具动态热加载。
+
 ### 共享规则与数据所有权
 
-- domain 包含真实的共享执行词汇，包括 ToolDefinition/ToolCall/ToolResult 和 Usage，因为它们嵌入持久化 Run/Message 和模型输入。不得包含注册表、供应商流协议、存储锁、事件缓冲、编排策略或任意工具方法。domain 文件按职责组织。局部 Validate 方法保留在所属类型上；行为/协议校验保留在相应使用方。
+- domain 包含真实的共享执行词汇，包括 ToolDefinition/ToolCall/ToolResult 和 Usage，因为它们嵌入持久化 Run/Message 和模型输入。不得包含注册表、供应商流协议、存储锁、事件缓冲、编排策略或任意工具方法。domain 文件按职责组织。局部 Validate 方法保留在所属类型上；行为/协议校验保留在相应使用方。`JSONSchemaDraft202012` 与 `ToolDefinition` 一起保留在 domain，因为 `ToolDefinition.Validate` 会检查 `$schema` 方言；domain 不得导入 tool，而 tool 可以导入 domain 执行更严格的注册表/Schema 校验。
 - 快照/配置/消息深拷贝行为属于值类型，而不是某一种存储实现。对外部实现确实需要的可变值类型，优先提供少量有文档的公共 Clone 方法（至少 RunSnapshot 和 SessionSnapshot；在对应边界评估 RunConfig、Message、ToolDefinition、Usage、RunResult）。嵌套辅助方法保持私有。不要复制拷贝逻辑，也不要公开所有私有函数。Clone 返回独立的可变数据；共享不可变内部数据属于实现细节。增加嵌套指针、Slice 和 Schema 字节的覆盖。
 - store 拥有确定性的终态发布规则，包括 Retain 前缀完整性与同一 Run 的失败通知锚点，而不是内存特定的锁机制。内置及未来 Store 复用同一个实现。候选 API：`store.TerminalHistory(run domain.RunSnapshot) (messages []domain.Message, notice *domain.RunFailureNotice, err error)`。它对已校验终态快照执行纯计算，返回独立拥有的可发布数据，不修改输入，也不执行存储 I/O。Completed 发布已校验的完整 Transcript；Failed/Cancelled 的 isolate 不返回消息/通知；retain 返回合法前缀及通知。确切签名和校验边界需审查；不要引入第二套状态转换引擎，也不要仅为搬文件增加公共辅助方法。Store 实现仍负责原子提交与独占，而不是该辅助方法。
 - Store 必须保护冻结配置和已记录用户输入不被跨提交修改，并保留原始执行证据。Session 是事务边界；只有 Run revision 用于 CAS。Session 索引锁仅用于查找/首次发布，独立 Session 锁用于准入/提交/Abort，已存储值不可变，不使用全局 Run 索引。内存适配器不是持久化存储；保留/淘汰、重启恢复和跨进程保障不在范围内。不要隐瞒这些运行限制。
@@ -180,7 +182,16 @@ type Stream interface {
 }
 ```
 
-完整 Run 身份是二元组 (SessionID, RunID)；SessionID 标识 Store 内的聚合，RunID 只需在该聚合内唯一。RunHandle.Ref、GetRun、LoadRun、AbortRun 使用该身份。对于 RunSnapshot、RunResult、Message、Event、RunError，拟议的权威身份字段为 RunRef，而不是另一组竞争字段或独立 RunID（SessionSnapshot.ActiveRunID 保留在其显式 Session 作用域内）。Step 和 ToolCall 分别保持在所属 Run/模型 Step 范围内。RunFailureNotice.Ref 与 AfterMessageID 引用同一个 Run；Session 历史中的通知被复制到 ModelRequest 时仍必须携带无歧义引用。准入前错误可以没有完整 Ref。合成系统消息不得虚构持久化消息身份。作为 #5 的一部分审查确切字段表示，包括部分错误身份，并更新所有关联；不要维护两个独立 Run 身份。不需要 ID 编码/路由或全局 Run 分配。
+完整 Run 身份是二元组（`SessionID`、`RunID`）；`SessionID` 标识 Store 内的聚合，`RunID` 只需在该 Session 内唯一。使用 `domain.RunRef` 表示权威的完整身份，并明确以下字段规则：
+
+- `RunSnapshot.Ref` 和 `RunResult.Ref` 是必需的 `RunRef` 字段，替代分散的 `SessionID`/`RunID` 身份字段。`RunHandle.Ref()` 返回同一个完整引用。`Store.LoadRun`、`Store.AbortRun` 和 `Kernel.GetRun` 接收 `domain.RunRef`。
+- `Event.Ref` 和 `RunFailureNotice.Ref` 是必需的 `RunRef` 字段。`RunFailureNotice.AfterMessageID` 必须指向 `Ref` 所标识的同一个 Run 中的消息，不能指向该 Session 中更早 Run 的消息。
+- `model.Request.Ref` 是必需字段，标识当前 Run 及其所属 Session。其历史记录可以包含该 Session 中更早 Run 的消息。
+- `RunError.Ref` 替代原有独立的 `RunID` 字段。一旦 Run 身份存在，就必须填充该字段；在 Run 分配之前产生的准入前错误可以使用零值。
+- `Message` 有意保留现有的 `RunID` 字段，**不增加 `Ref`**。Message 是有作用域的值，而不是可独立寻址的资源：在 `SessionSnapshot.History` 中，`SessionSnapshot.ID` 加上每条消息的 `RunID` 可以确定其所属 Run；在 `model.Request.History` 中，`model.Request.Ref.SessionID` 加上每条消息的 `RunID` 也可以确定其所属 Run。在 `RunSnapshot.Transcript` 中，由外层 `RunSnapshot.Ref` 提供完整作用域，且每条消息的 `RunID` 必须等于 `Ref.RunID`。Message 作为 Event 的内容发出时，由 `Event.Ref` 提供完整身份。未来任何需要暴露脱离上下文的 Message 的 API，都必须同时携带明确的外层 `RunRef`，不能默认 `RunID` 全局唯一。
+- `SessionSnapshot.ActiveRunID` 仍是由 `SessionSnapshot.ID` 限定作用域的 `RunID`。`Step` 由所属 Run 限定作用域；`ToolCall` 由其来源 Model Step 限定作用域。准入前错误可以没有完整 Ref。合成系统消息不得虚构持久化消息身份。
+
+这样可以让独立消费的 Run 寻址值保持明确，同时避免在每条 Transcript 消息中重复存储 `SessionID`。每个作用域只保留一个身份来源；不要引入相互竞争的 ID、ID 编码/路由或全局 Run 分配。
 
 宿主组装（示意；模型和注册表参数由应用提供，而不是内核里的具体供应商）：
 
@@ -242,13 +253,15 @@ func (echo) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
 | --- | --- |
 | AgentDefinition、RunRequest、RunLimits、RunConfig、FailureHistoryPolicy 及其常量 | domain，名称不变 |
 | RunStatus、RunPhase、StepKind、StepStatus、MessageRole 及全部相关常量/方法 | domain，名称不变 |
-| Step、Message、ToolDefinition、ToolCall、ToolResult、Usage、TokenTally、UsageSummary、RunFailureNotice、SessionSnapshot、RunSnapshot、RunResult | domain，名称不变；新增 RunRef 并调整身份；删除 SessionSnapshot.Revision |
-| ErrorCode、全部 Error* 错误码、RunError、Error/Clone/Valid 方法 | domain，名称不变，错误支持 RunRef |
-| JSONSchemaDraft202012 | tool（Schema 校验职责；domain.ToolDefinition.Validate 只做局部结构校验而不导入 tool；若当前 Validate 需要该常量，则将其保留在共享 ToolDefinition 所在包，避免引入循环） |
+| Step、ToolDefinition、ToolCall、ToolResult、Usage、TokenTally、UsageSummary、SessionSnapshot | domain，名称不变；删除 SessionSnapshot.Revision；SessionSnapshot.ActiveRunID 仍由 SessionSnapshot.ID 限定作用域 |
+| Message | domain；保留 `RunID`，不增加 `Ref`，通过外层 Session 作用域解析；具体作用域规则见 §4 |
+| RunSnapshot、RunResult、RunFailureNotice | domain；使用必需的 `Ref RunRef`；RunSnapshot 将分散的 SessionID/RunID 字段替换为 Ref，RunFailureNotice.AfterMessageID 由其 Ref 限定作用域 |
+| ErrorCode、全部 Error* 错误码、RunError、Error/Clone/Valid 方法 | domain；RunError 将 `RunID` 替换为 `Ref RunRef`，仅准入前错误可以使用零值 |
+| JSONSchemaDraft202012 | domain，与 ToolDefinition 放在一起；`ToolDefinition.Validate` 会检查 `$schema` 方言，因此将该常量移入 tool 会造成 domain↔tool 导入循环 |
 | RunCommit、Store | store.Commit、store.Store |
-| ModelRequest、ModelEvent、ModelEventKind、FinishReason、Model、ModelStream | model.Request、model.Event、model.EventKind、model.FinishReason、model.Model、model.Stream；对应常量和方法迁入该包 |
+| ModelRequest、ModelEvent、ModelEventKind、FinishReason、Model、ModelStream | model.Request（包含必需的 `Ref domain.RunRef`）、model.Event、model.EventKind、model.FinishReason、model.Model、model.Stream；对应常量和方法迁入该包 |
 | ToolRegistry、ToolExecutor、ErrToolInvariant | tool.Registry、tool.Executor、tool.ErrToolInvariant |
-| Event、EventType、EventStream、ErrEventOverflow、ErrEventStreamClosed | event.Event、event.Type、event.Stream、event.ErrEventOverflow、event.ErrEventStreamClosed；事件常量及方法迁入该包 |
+| Event、EventType、EventStream、ErrEventOverflow、ErrEventStreamClosed | event.Event（包含必需的 `Ref domain.RunRef`）、event.Type、event.Stream、event.ErrEventOverflow、event.ErrEventStreamClosed；事件常量及方法迁入该包 |
 | RunHandle | axiom.RunHandle，Ref 替换 ID |
 | NewMemoryStore（#14，未合并） | memory.New() store.Store |
 | Validate、Valid、IsTerminal、IsSuccessful、UsageSummary.Add | 保留在权威所属类型上；保持行为 |
@@ -268,7 +281,7 @@ func (echo) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
 
 审查问题：
 - D1：共享执行领域是否足够内聚、值得独立公共包，还是 A/B 实际所有权更简单？`domain` 命名是否合适？
-- D2：现在是否有理由独立拆出 store/model/tool/event 公共端口，是否有应保持在一起的包？根包门面是否精简易用？
+- D2：store/model/tool/event 聚焦端口是否形成了有意义的扩展边界？特别是即使 engine 目前是 model/tool 在仓库内唯一的导入方，现在是否仍有理由将它们拆成独立公共包？根包门面是否精简易用？
 - D3：拟议依赖图是否适用于真实导入、拷贝/校验/历史规则与外部适配器实现？必要时提出更小而内聚的辅助 API。
 - D4：RunRef 字段迁移与删除 Session revision 是否完整，是否没有重复身份或歧义？实施前确认确切命名与 API 签名。
 - D5：哪一个聚焦 PR 先合并共享契约，#14 如何 Rebase 且不丢失已确认的正确性要求？哪些变更确实推迟到 #6–#9？
