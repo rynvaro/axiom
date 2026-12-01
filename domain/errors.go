@@ -1,6 +1,4 @@
-package axiom
-
-import "errors"
+package domain
 
 // ErrorCode is the typed category of a RunError. Codes are stable
 // machine-readable strings; the Message of a RunError carries the safe,
@@ -57,16 +55,17 @@ func (c ErrorCode) Valid() bool {
 
 // RunError is the typed error carried by Steps, ToolResults, Events, and
 // terminal Run outcomes. Message must be safe to surface: it never
-// contains secrets, credentials, or provider-internal detail. IDs identify
-// the Run, Step, and ToolCall the error relates to; they are empty when
-// not applicable.
+// contains secrets, credentials, or provider-internal detail. Ref identifies the Run the error relates to; StepID and ToolCallID
+// identify the Step and ToolCall. They are empty when not applicable.
 type RunError struct {
 	// Code is the error category.
 	Code ErrorCode
 	// Message is the safe, human-readable detail of the error.
 	Message string
-	// RunID identifies the Run the error relates to, if any.
-	RunID string
+	// Ref identifies the Run the error relates to, if any. It is the
+	// zero value for a pre-admission error, before a Run has been
+	// assigned.
+	Ref RunRef
 	// StepID identifies the Step the error relates to, if any.
 	StepID string
 	// ToolCallID identifies the ToolCall the error relates to, if any.
@@ -96,24 +95,3 @@ func (e *RunError) Clone() *RunError {
 	copied := *e
 	return &copied
 }
-
-// Sentinel errors for the event stream and the tool executor. Callers must
-// test for them with errors.Is, including through wrapped errors, so that
-// adapters may add context without losing the signal.
-var (
-	// ErrEventOverflow signals that the bounded event buffer overflowed
-	// and the consumer was detached. The Run continues; Wait and GetRun
-	// remain authoritative.
-	ErrEventOverflow = errors.New("event stream overflow")
-	// ErrEventStreamClosed signals that the event stream was explicitly
-	// closed before it was exhausted. It is distinct from a normal EOF
-	// after terminal delivery and from an overflow.
-	ErrEventStreamClosed = errors.New("event stream closed")
-	// ErrToolInvariant signals a genuine kernel invariant failure from a
-	// tool executor. Any host-registered executor may return it;
-	// registration is the trust boundary in v0.0.1, not an additional
-	// privilege or trust marker. It must be reserved for invariant
-	// failures, never for ordinary domain errors, and it fails the Run
-	// with ErrorInternal.
-	ErrToolInvariant = errors.New("tool execution invariant violated")
-)

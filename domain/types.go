@@ -1,4 +1,4 @@
-package axiom
+package domain
 
 import (
 	"encoding/json"
@@ -64,7 +64,7 @@ type AgentDefinition struct {
 	// adapter-defined.
 	ModelRef string
 	// AllowedTools lists the names of the tools the agent may call. The
-	// engine resolves each name through the ToolRegistry; see Tool.
+	// engine resolves each name through the tool.Registry; see Tool.
 	AllowedTools []string
 	// DefaultLimits apply when a RunRequest does not override them.
 	DefaultLimits RunLimits
@@ -93,8 +93,8 @@ type RunRequest struct {
 }
 
 // RunConfig is the resolved, frozen configuration of one Run, snapshotted
-// at start. The engine builds each ModelRequest from it. System
-// instructions are synthesized from this snapshot for every ModelRequest;
+// at start. The engine builds each model.Request from it. System
+// instructions are synthesized from this snapshot for every model.Request;
 // they are never stored in the Run transcript or Session history.
 type RunConfig struct {
 	// AgentID identifies the agent this Run was started from.
@@ -115,7 +115,7 @@ type RunConfig struct {
 
 // ToolDefinition describes one registered tool. The name and the input
 // schema are the contract the model sees; the executor is bound by the
-// ToolRegistry, not by this definition.
+// tool.Registry, not by this definition.
 type ToolDefinition struct {
 	// Name is the registered tool name the model must use.
 	Name string
@@ -258,7 +258,7 @@ type MessageRole string
 
 const (
 	// MessageRoleSystem is a synthesized system message. It exists only
-	// in a constructed ModelRequest and is never stored in a transcript
+	// in a constructed model.Request and is never stored in a transcript
 	// or history.
 	MessageRoleSystem MessageRole = "system"
 	// MessageRoleUser is a user-supplied message.
@@ -316,7 +316,7 @@ type Step struct {
 //     ToolResult must be nil.
 //   - assistant messages use Text and/or ToolCalls, never ToolResult.
 //     A stop response with neither text nor tool calls is a protocol
-//     error, not an empty message; see FinishReason. Whitespace-only Text
+//     error, not an empty message; see model.FinishReason. Whitespace-only Text
 //     counts as text: it is never silently trimmed.
 //   - tool messages carry exactly one ToolResult: Text must be empty and
 //     ToolCalls must be empty. Tool output lives only in ToolResult.Text.
@@ -421,8 +421,8 @@ type UsageSummary struct {
 // notice is published either; later Runs receive published notices even
 // under Isolate, because a notice is history, not a retained failure.
 type RunFailureNotice struct {
-	// RunID identifies the failed Run.
-	RunID string
+	// Ref is the complete identity of the failed Run.
+	Ref RunRef
 	// AfterMessageID anchors the notice chronologically: it is the ID of
 	// the last published message before the failed Run, or empty when
 	// there was none.
@@ -452,9 +452,6 @@ type SessionSnapshot struct {
 	// ActiveRunID identifies the currently active Run, or is empty when
 	// no Run is active.
 	ActiveRunID string
-	// Revision is the monotonically increasing revision of the Session.
-	// Store writes are checked against it; see RunCommit.
-	Revision uint64
 	// History is the ordered published conversation history of the
 	// Session.
 	History []Message
@@ -463,14 +460,25 @@ type SessionSnapshot struct {
 	FailureNotices []RunFailureNotice
 }
 
+// RunRef is the complete identity of a Run: the Session it belongs to
+// and its Run ID, unique within that Session. RunID is unique only
+// within its Session; there is no global RunID allocation or lookup.
+// RunRef is the identity used by Store.LoadRun, Store.AbortRun,
+// RunHandle.Ref, and Kernel.GetRun; see docs/spec.md.
+type RunRef struct {
+	// SessionID identifies the Session the Run belongs to.
+	SessionID string
+	// RunID identifies the Run within its Session.
+	RunID string
+}
+
 // RunSnapshot is a serializable-shaped public snapshot of a Run. It
 // carries no secrets, contexts, channels, or live handles. Snapshots
 // returned across a boundary are copies; see Clone.
 type RunSnapshot struct {
-	// ID is the Run identifier, unique within the shared Store.
-	ID string
-	// SessionID identifies the Session the Run belongs to.
-	SessionID string
+	// Ref is the complete identity of the Run: the Session it belongs
+	// to and its Run ID, unique within that Session.
+	Ref RunRef
 	// Revision is the monotonically increasing revision of the Run.
 	Revision uint64
 	// Config is the frozen configuration snapshot of the Run.
@@ -502,228 +510,11 @@ type RunSnapshot struct {
 	FinalMessageID string
 }
 
-// FinishReason reports how a model invocation completed. It is normalized
-// by the model adapter: known provider reasons map to one of these four
-// values, and an unrecognized provider reason is a protocol error, never
-// a successful stop.
-type FinishReason string
-
-const (
-	// FinishReasonStop is a normal completion with a final answer.
-	FinishReasonStop FinishReason = "stop"
-	// FinishReasonToolCalls is a completion that requests tool calls.
-	FinishReasonToolCalls FinishReason = "tool_calls"
-	// FinishReasonLength is an unsuccessful completion: the response was
-	// truncated by a length limit. It fails the Run with a model error;
-	// no partial message is committed and no tools are executed.
-	FinishReasonLength FinishReason = "length"
-	// FinishReasonContentFilter is an unsuccessful completion: the
-	// response was stopped by a content filter. It is handled like
-	// FinishReasonLength.
-	FinishReasonContentFilter FinishReason = "content_filter"
-)
-
-// Valid reports whether f is one of the defined finish reasons.
-func (f FinishReason) Valid() bool {
-	switch f {
-	case FinishReasonStop, FinishReasonToolCalls, FinishReasonLength,
-		FinishReasonContentFilter:
-		return true
-	default:
-		return false
-	}
-}
-
-// IsSuccessful reports whether f is a successful completion. Only stop
-// and tool_calls are successful; length and content_filter are
-// unsuccessful completions that fail the Run.
-func (f FinishReason) IsSuccessful() bool {
-	return f == FinishReasonStop || f == FinishReasonToolCalls
-}
-
-// ModelEventKind distinguishes the kinds of events in a normalized model
-// stream.
-type ModelEventKind string
-
-const (
-	// ModelEventTextDelta is a fragment of assistant text.
-	ModelEventTextDelta ModelEventKind = "text_delta"
-	// ModelEventToolCallStart announces a tool call, before its
-	// arguments arrive.
-	ModelEventToolCallStart ModelEventKind = "tool_call_start"
-	// ModelEventToolArgumentsDelta is a fragment of a tool call's JSON
-	// arguments.
-	ModelEventToolArgumentsDelta ModelEventKind = "tool_arguments_delta"
-	// ModelEventCompleted is the terminal event of a model invocation,
-	// carrying the finish reason and the reported usage, if any.
-	ModelEventCompleted ModelEventKind = "completed"
-)
-
-// Valid reports whether k is one of the defined model event kinds.
-func (k ModelEventKind) Valid() bool {
-	switch k {
-	case ModelEventTextDelta, ModelEventToolCallStart,
-		ModelEventToolArgumentsDelta, ModelEventCompleted:
-		return true
-	default:
-		return false
-	}
-}
-
-// ModelRequest is one request to a model. It is assembled by the engine
-// from the frozen RunConfig, the published Session history, and the Run's
-// staged transcript. Messages are ordered; the synthesized system message
-// comes first and is derived from RunConfig for this request only.
-type ModelRequest struct {
-	// ModelRef names the model to invoke, from the frozen RunConfig.
-	ModelRef string
-	// Messages are the ordered messages for this request: the synthesized
-	// system message, the published history, and the staged transcript.
-	Messages []Message
-	// Tools are the tool definitions available to this request.
-	Tools []ToolDefinition
-	// FailureNotices are the typed failure notices published to the
-	// Session, passed to the model so it can see that a previous Run
-	// ended abnormally. A notice carries at least the prior Run ID, its
-	// terminal status, a safe error code and message, a chronological
-	// anchor, and an incomplete-batch warning. Notices are passed in
-	// publication order, as explicitly labeled kernel-origin,
-	// non-privileged runtime data: never as a fabricated assistant
-	// answer, a tool result, an actual user utterance, or a system
-	// instruction.
-	FailureNotices []RunFailureNotice
-}
-
-// ModelEvent is one normalized event in a model stream. Events are
-// observations of one model invocation; they are not Run events.
-type ModelEvent struct {
-	// Kind is the kind of the event.
-	Kind ModelEventKind
-	// TextDelta is a fragment of assistant text, for text_delta events.
-	TextDelta string
-	// CallID is the adapter-normalized ID of the tool call, for
-	// tool_call_start and tool_arguments_delta events.
-	CallID string
-	// ToolName is the requested tool name, for tool_call_start events.
-	ToolName string
-	// ArgumentsDelta is a fragment of the tool call's JSON arguments,
-	// for tool_arguments_delta events.
-	ArgumentsDelta string
-	// FinishReason is how the invocation completed, for completed events.
-	FinishReason FinishReason
-	// Usage is the token usage reported by the provider for this
-	// invocation, nil when the provider reported none. It is counted
-	// once, on this completed event.
-	Usage *Usage
-}
-
-// EventType identifies the type of a Run event. Event payloads must not
-// expose credentials.
-type EventType string
-
-const (
-	// EventRunStarted is emitted when a Run enters Running.
-	EventRunStarted EventType = "run.started"
-	// EventModelStarted is emitted when a model invocation starts.
-	EventModelStarted EventType = "model.started"
-	// EventMessageDelta is a provisional text fragment of the current
-	// model round. It is not a committed message.
-	EventMessageDelta EventType = "message.delta"
-	// EventMessageCompleted is emitted when a message is committed.
-	EventMessageCompleted EventType = "message.completed"
-	// EventModelCompleted is emitted when a model invocation completes
-	// successfully.
-	EventModelCompleted EventType = "model.completed"
-	// EventToolStarted is emitted when a tool call starts executing.
-	EventToolStarted EventType = "tool.started"
-	// EventToolCompleted is emitted when a tool call completes
-	// successfully.
-	EventToolCompleted EventType = "tool.completed"
-	// EventToolFailed is emitted when a tool call is rejected or fails.
-	// A tool rejection emits tool.failed without tool.started.
-	EventToolFailed EventType = "tool.failed"
-	// EventRunCompleted is emitted after committing the terminal
-	// Completed state.
-	EventRunCompleted EventType = "run.completed"
-	// EventRunFailed is emitted after committing the terminal Failed
-	// state.
-	EventRunFailed EventType = "run.failed"
-	// EventRunCancelled is emitted after committing the terminal
-	// Cancelled state.
-	EventRunCancelled EventType = "run.cancelled"
-)
-
-// Valid reports whether t is one of the defined event types.
-func (t EventType) Valid() bool {
-	switch t {
-	case EventRunStarted, EventModelStarted, EventMessageDelta,
-		EventMessageCompleted, EventModelCompleted, EventToolStarted,
-		EventToolCompleted, EventToolFailed, EventRunCompleted,
-		EventRunFailed, EventRunCancelled:
-		return true
-	default:
-		return false
-	}
-}
-
-// Event is one ordered observation of a Run. Sequence numbers increase
-// within a Run. Event payloads must not expose credentials.
-//
-// Required payload fields depend on Type; unrelated payload fields are
-// absent:
-//
-//   - run.started: no payload beyond the base fields.
-//   - model.started: StepID.
-//   - message.delta: MessageID and Delta; the provisional text shares the
-//     preassigned MessageID of the later message.completed.
-//   - message.completed: MessageID and Message.
-//   - model.completed: StepID, and Usage when the provider reported any.
-//   - tool.started: StepID and ToolCallID.
-//   - tool.completed: StepID and ToolCallID.
-//   - tool.failed: StepID, ToolCallID, and Failure.
-//   - run.completed: Result.
-//   - run.failed: Failure.
-//   - run.cancelled: Failure, the cancellation reason.
-type Event struct {
-	// Version is the event schema version.
-	Version uint16
-	// RunID identifies the Run the event belongs to.
-	RunID string
-	// Sequence is the strictly increasing sequence number of the event
-	// within its Run, starting at 1. There is no global ordering across
-	// Runs.
-	Sequence uint64
-	// Type is the type of the event.
-	Type EventType
-	// Timestamp is when the event was emitted.
-	Timestamp time.Time
-	// StepID identifies the Step the event relates to, if any.
-	StepID string
-	// MessageID identifies the Message the event relates to, if any.
-	MessageID string
-	// ToolCallID identifies the ToolCall the event relates to, if any.
-	ToolCallID string
-	// Delta is a provisional text fragment, for message.delta events.
-	Delta string
-	// Message is the committed message, for message.completed events.
-	Message *Message
-	// Usage is the token usage reported by the model, for model.completed
-	// events, when the provider reported any.
-	Usage *Usage
-	// Failure is the terminal or step error, for run.failed,
-	// run.cancelled, and tool.failed events.
-	Failure *RunError
-	// Result is the terminal result, for run.completed events.
-	Result *RunResult
-}
-
 // RunResult is the terminal result of a Run. It is the authoritative
 // output of the Run, independent of event consumption.
 type RunResult struct {
-	// RunID identifies the Run.
-	RunID string
-	// SessionID identifies the Session the Run belonged to.
-	SessionID string
+	// Ref is the complete identity of the Run this result belongs to.
+	Ref RunRef
 	// Status is the terminal status of the Run.
 	Status RunStatus
 	// Final is the final assistant message of a completed Run, or nil
@@ -734,16 +525,4 @@ type RunResult struct {
 	// Failure is the terminal error of a failed or cancelled Run, nil
 	// otherwise.
 	Failure *RunError
-}
-
-// RunCommit is one atomic store write of Run and Session state. The store
-// applies it only when the stored Run revision matches
-// ExpectedRunRevision; see Store.
-type RunCommit struct {
-	// ExpectedRunRevision is the Run revision the commit was computed
-	// against. A mismatch rejects the commit.
-	ExpectedRunRevision uint64
-	// Next is the Run snapshot to store. It must not be shared with the
-	// caller afterwards; see Store.CommitRun.
-	Next RunSnapshot
 }

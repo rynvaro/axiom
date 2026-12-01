@@ -1,4 +1,4 @@
-package axiom
+package domain
 
 import (
 	"encoding/json"

@@ -2,20 +2,20 @@
 
 [English](../spec.md) · [架构](architecture.md)
 
-**状态：** v0.0.1 语言无关行为规范，已与被接受的核心契约设计提案（[提案 0001](proposals/0001-core-contracts.md)，PR #12 接受、Issue #4 实现）对齐。接口名称为示意，尚非稳定 API。MUST 表示不变量，SHOULD 表示建议。实现前需维护者审阅。
+**状态：** v0.0.1 语言无关行为规范，已与被接受的核心契约设计提案（[提案 0001](proposals/0001-core-contracts.md)，PR #12 接受、Issue #4 实现）对齐。包边界与 RunRef 身份映射遵循[提案 0002](proposals/0002-package-architecture.md)（PR #16 接受）。接口名称为示意，尚非稳定 API。MUST 表示不变量，SHOULD 表示建议。实现前需维护者审阅。
 
 ## 1. 数据与所有权
 
 | 实体 | 最小字段/职责 |
 | --- | --- |
 | AgentDefinition | ID、指令、模型引用、允许的工具、默认限制 |
-| Session | ID、Agent 引用、有序已提交消息、修订号 |
-| Run | ID、Session ID、配置快照、状态、阶段、步数、Usage、时间、结果 |
+| Session | ID、Agent 引用、有序已提交消息 |
+| Run | Ref（Session ID + Run ID）、配置快照、状态、阶段、步数、Usage、时间、结果 |
 | Step | ID、Run ID、序号、类型（模型/工具）、状态、尝试次数（初始 1）、耗时和结果/错误 |
 | Message | ID、角色、类型化内容、可选工具调用或结果关联 |
 | ToolCall | 调用 ID、注册工具名、完整 JSON 参数 |
 | ToolResult | 调用 ID、成功/错误状态、结果内容 |
-| Event | 规范版本、Run ID、序列号、类型、时间、可选 Step/Message/Call ID、载荷 |
+| Event | 规范版本、RunRef、序列号、类型、时间、可选 Step/Message/Call ID、载荷 |
 | FailureHistoryPolicy | 失败历史发布策略：默认隔离 / 可选保留 |
 | RunFailureNotice | 保留策略下失败 Run 的类型化终态通知 |
 
@@ -31,22 +31,23 @@ Session 拥有已提交消息，Run 拥有执行进度和结果。同一 Session
 
 ```text
 Kernel.Start(context, RunRequest) -> RunHandle
+RunHandle.Ref() -> RunRef
 RunHandle.Events() -> ordered event stream
 RunHandle.Wait() -> terminal RunResult
 RunHandle.Cancel() -> acknowledgement
-Kernel.GetRun(runID) -> state snapshot
-Model.Stream(context, ModelRequest) -> ModelEvent stream
-ToolRegistry.Resolve(name) -> ToolDefinition + ToolExecutor
-ToolExecutor.Execute(context, validatedCall) -> 输出文本或错误；引擎据此构造 ToolResult
-Store.BeginRun(context, initialRun) -> Session and Run snapshots
-Store.CommitRun(context, RunCommit) -> Run snapshot
-Store.LoadSession(id), Store.LoadRun(id)
-Store.AbortRun(context, sessionID, runID)
+Kernel.GetRun(RunRef) -> state snapshot
+Model.Stream(context, model.Request) -> model.Event stream
+tool.Registry.Resolve(name) -> domain.ToolDefinition + tool.Executor
+tool.Executor.Execute(context, validatedCall) -> 输出文本或错误；引擎据此构造 ToolResult
+store.Store.BeginRun(context, initialRun) -> Session and Run snapshots
+store.Store.CommitRun(context, store.Commit) -> Run snapshot
+store.Store.LoadSession(id), store.Store.LoadRun(RunRef)
+store.Store.AbortRun(context, RunRef)
 ```
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
-BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Session 修订号在独占、释放与历史发布时变化；Run 修订号每次提交变化。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
+BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或重复 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。CommitRun 检查身份、活跃独占权与期望的 Run 修订号；拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝。
 
 ## 3. 状态与阶段
 

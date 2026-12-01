@@ -1,8 +1,9 @@
-// Internal tests for the unexported clone methods in clone.go. The clone
-// methods are unexported by design: copying is an internal kernel
-// mechanism, and public snapshots are read-only views. These tests run in
-// package axiom so they can call clone directly.
-package axiom
+// Internal tests for the unexported clone helpers in clone.go. The
+// nested clone helpers are unexported by design: copying a nested value
+// is an internal mechanism of this package. The top-level snapshot
+// Clone methods are exported so a Store in another package can copy
+// snapshots; these tests run in package domain and call both.
+package domain
 
 import (
 	"encoding/json"
@@ -11,7 +12,7 @@ import (
 
 func TestSessionSnapshotCloneIsolation(t *testing.T) {
 	original := SessionSnapshot{
-		ID: "sess-1", AgentID: "agent-1", Revision: 2,
+		ID: "sess-1", AgentID: "agent-1",
 		History: []Message{
 			{
 				ID: "msg-1", RunID: "run-1", Role: MessageRoleUser, Text: "hi",
@@ -29,12 +30,12 @@ func TestSessionSnapshotCloneIsolation(t *testing.T) {
 		},
 		FailureNotices: []RunFailureNotice{
 			{
-				RunID: "run-0", Status: RunStatusFailed,
+				Ref: RunRef{SessionID: "sess-1", RunID: "run-0"}, Status: RunStatusFailed,
 				Failure: &RunError{Code: ErrorInternal, Message: "boom"},
 			},
 		},
 	}
-	copied := original.clone()
+	copied := original.Clone()
 	// Mutate every mutable part of the original through its own fields.
 	original.History[0].Text = "changed"
 	original.History[1].ToolCalls[0].Name = "other"
@@ -56,7 +57,7 @@ func TestSessionSnapshotCloneIsolation(t *testing.T) {
 
 func TestRunSnapshotCloneIsolation(t *testing.T) {
 	original := RunSnapshot{
-		ID: "run-1", SessionID: "sess-1", Revision: 3,
+		Ref: RunRef{SessionID: "sess-1", RunID: "run-1"}, Revision: 3,
 		Config: RunConfig{
 			AgentID: "agent-1",
 			Tools: []ToolDefinition{
@@ -72,7 +73,7 @@ func TestRunSnapshotCloneIsolation(t *testing.T) {
 		},
 		Failure: &RunError{Code: ErrorModel, Message: "bad"},
 	}
-	copied := original.clone()
+	copied := original.Clone()
 	original.Config.Tools[0].InputSchema[0] = 'X'
 	original.Config.Tools[0].Name = "other"
 	original.Steps[0].Failure.Message = "changed"
@@ -98,13 +99,13 @@ func TestRunSnapshotCloneIsolation(t *testing.T) {
 func TestCloneHandlesNilSlicesAndPointers(t *testing.T) {
 	// Cloning a zero-value snapshot must not allocate or panic, and the
 	// clone must stay nil where the original is nil.
-	original := RunSnapshot{ID: "run-1"}
-	copied := original.clone()
+	original := RunSnapshot{Ref: RunRef{SessionID: "sess-1", RunID: "run-1"}}
+	copied := original.Clone()
 	if copied.Steps != nil || copied.Transcript != nil || copied.Failure != nil {
 		t.Errorf("clone of a zero-value snapshot should keep nil fields, got %+v", copied)
 	}
 	session := SessionSnapshot{ID: "sess-1"}
-	copiedSession := session.clone()
+	copiedSession := session.Clone()
 	if copiedSession.History != nil || copiedSession.FailureNotices != nil {
 		t.Errorf("clone of a zero-value session should keep nil fields, got %+v", copiedSession)
 	}

@@ -1,0 +1,79 @@
+package store
+
+import (
+	"context"
+
+	"github.com/rynvaro/axiom/domain"
+)
+
+// Commit is one atomic store write of Run and Session state. The store
+// applies it only when the stored Run revision matches
+// ExpectedRunRevision; see Store.
+type Commit struct {
+	// ExpectedRunRevision is the Run revision the commit was computed
+	// against. A mismatch rejects the commit.
+	ExpectedRunRevision uint64
+	// Next is the Run snapshot to store. It must not be shared with the
+	// caller afterwards; see Store.CommitRun.
+	Next domain.RunSnapshot
+}
+
+// Store is the persistence port for Sessions and Runs. All writes are
+// revision-checked and atomic: a commit applies the Run and Session
+// changes together or not at all, with no partial mutations on error.
+// The in-memory implementation is issue #5; durable transaction
+// semantics are deferred.
+//
+// Store implementations must return deep copies of snapshots: mutable
+// slices, byte buffers, and pointer fields must never be shared with
+// stored state or with a previously returned snapshot. The built-in implementation copies snapshots with the exported
+// domain.Clone methods; external implementers owe the same copy contract
+// themselves.
+//
+// The Run revision changes on each commit; the Session has no revision.
+type Store interface {
+	// BeginRun is one atomic operation: create the Session if absent,
+	// verify the AgentID binding, reject an occupied Session or a
+	// duplicate RunID, record the Created Run (including the user
+	// message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. A shared Store
+	// must coordinate all callers, including multiple engine instances.
+	// Different Sessions may execute concurrently.
+	BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error)
+	// CommitRun applies one revision-checked atomic commit and returns
+	// the stored Run snapshot afterwards. It checks identity, the
+	// active reservation, and the expected Run revision; a mismatch
+	// rejects the commit with a storage error. It copies the supplied
+	// complete next snapshot and increments the Run revision; a terminal
+	// commit also releases the reservation atomically. Terminal
+	// publication happens in the same transaction: on Completed the
+	// entire validated transcript is appended to Session history, and
+	// on Failed or Cancelled the frozen failure history policy is
+	// applied. No partial commits on error. CommitRun covers
+	// intermediate transitions too: the engine commits Created to
+	// Running before emitting run.started or invoking anything
+	// external, and commits Created to Cancelled directly when a Run
+	// is cancelled before it starts. A failed Running commit is a
+	// storage failure and must not initiate external work.
+	//
+	// If a terminal commit itself fails, the handle still resolves
+	// with Failed and a storage_error, and no authoritative final
+	// output; LoadRun may show the last successfully stored
+	// nonterminal snapshot. This is an explicit exception to the
+	// normal terminal-commit and terminal-event invariant.
+	CommitRun(ctx context.Context, change Commit) (domain.RunSnapshot, error)
+	// LoadRun returns the stored snapshot of a Run.
+	LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnapshot, error)
+	// LoadSession returns the stored snapshot of a Session.
+	LoadSession(ctx context.Context, sessionID string) (domain.SessionSnapshot, error)
+	// AbortRun releases the Session reservation of a Run without a
+	// terminal commit, for example when the engine cannot commit the
+	// terminal state. It must not invent a terminal outcome. AbortRun
+	// is attempted with a fresh bounded cleanup context, not the
+	// already cancelled Run context. It is idempotent and
+	// owner-checked: it releases only that Run's reservation, never
+	// publishes history, and does not delete recorded evidence. If
+	// cleanup fails, AbortRun reports the error and the Session stays
+	// unavailable until host intervention, rather than risking two
+	// writers.
+	AbortRun(ctx context.Context, ref domain.RunRef) error
+}

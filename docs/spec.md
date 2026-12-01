@@ -2,20 +2,20 @@
 
 [简体中文](zh-CN/spec.md) · [Architecture](architecture.md)
 
-**Status:** v0.0.1 behavioral contract, language-neutral, reconciled with the accepted core contracts design proposal ([Proposal 0001](proposals/0001-core-contracts.md), accepted in PR #12 and implemented in issue #4). Names are illustrative, not released signatures. MUST denotes an invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
+**Status:** v0.0.1 behavioral contract, language-neutral, reconciled with the accepted core contracts design proposal ([Proposal 0001](proposals/0001-core-contracts.md), accepted in PR #12 and implemented in issue #4). Package boundaries and the RunRef identity mapping follow [Proposal 0002](proposals/0002-package-architecture.md), accepted in PR #16. Names are illustrative, not released signatures. MUST denotes an invariant; SHOULD denotes a recommendation. Changes before implementation require maintainer review.
 
 ## 1. Data and ownership
 
 | Entity | Minimum fields / responsibility |
 | --- | --- |
 | AgentDefinition | ID, instructions, model reference, allowed tool definitions, default limits |
-| Session | ID, agent reference, ordered committed messages, revision |
-| Run | ID, session ID, resolved configuration snapshot, status, phase, step count, usage, timestamps, outcome |
+| Session | ID, agent reference, ordered committed messages |
+| Run | Ref (Session ID + Run ID), resolved configuration snapshot, status, phase, step count, usage, timestamps, outcome |
 | Step | ID, run ID, ordinal, kind (model/tool), status, attempt (1 initially), timing, outcome/error |
 | Message | ID, role (system/user/assistant/tool), typed content, optional tool calls or tool result correlation |
 | ToolCall | call ID, registered tool name, complete JSON arguments |
 | ToolResult | call ID, success/error status, typed result content |
-| Event | schema version, run ID, sequence, type, timestamp, optional step/message/call ID, typed payload |
+| Event | schema version, RunRef, sequence, type, timestamp, optional step/message/call ID, typed payload |
 | FailureHistoryPolicy | default isolate / opt-in retain for failed history publication |
 | RunFailureNotice | typed terminal notice for a failed Run under the retain policy |
 
@@ -31,22 +31,23 @@ Failed history publication is configurable per Agent, overridable per Run, and f
 
 ```text
 Kernel.Start(context, RunRequest) -> RunHandle
+RunHandle.Ref() -> RunRef
 RunHandle.Events() -> ordered event stream
 RunHandle.Wait() -> terminal RunResult
 RunHandle.Cancel() -> acknowledgement
-Kernel.GetRun(runID) -> state snapshot
-Model.Stream(context, ModelRequest) -> ModelEvent stream
-ToolRegistry.Resolve(name) -> ToolDefinition + ToolExecutor
-ToolExecutor.Execute(context, validatedCall) -> output text or error; the engine builds the ToolResult
-Store.BeginRun(context, initialRun) -> Session and Run snapshots
-Store.CommitRun(context, RunCommit) -> Run snapshot
-Store.LoadSession(id), Store.LoadRun(id)
-Store.AbortRun(context, sessionID, runID)
+Kernel.GetRun(RunRef) -> state snapshot
+Model.Stream(context, model.Request) -> model.Event stream
+tool.Registry.Resolve(name) -> domain.ToolDefinition + tool.Executor
+tool.Executor.Execute(context, validatedCall) -> output text or error; the engine builds the ToolResult
+store.Store.BeginRun(context, initialRun) -> Session and Run snapshots
+store.Store.CommitRun(context, store.Commit) -> Run snapshot
+store.Store.LoadSession(id), store.Store.LoadRun(RunRef)
+store.Store.AbortRun(context, RunRef)
 ```
 
 These are behavioral contracts, not language-specific code. A non-streaming provider emits its full text and tool calls as events followed by the completed event; it must not claim token streaming. The kernel must collect a complete normalized response for state and history. The host injects model, registry and store. A minimal memory implementation and fake adapters are sufficient initially. A commit atomically updates related run/session/message changes in the in-memory store; durable transaction semantics are deferred.
 
-BeginRun is one atomic operation: create the Session if absent, verify the AgentID binding, reject an occupied Session or a duplicate RunID, record the Created Run (including the user message), reserve the Session by RunID, and return snapshots with assigned revisions. No partial mutations on error. CommitRun checks identity, the active reservation, and the expected Run revision; it copies the supplied complete next snapshot and increments the Run revision, and a terminal commit also releases the reservation atomically. Terminal publication happens in the same transaction: on Completed the entire validated transcript is appended to Session history, and on Failed or Cancelled the frozen failure history policy is applied. No partial commits on error. The Session revision changes on reservation, release, and history publication; the Run revision changes on each commit. AbortRun is idempotent and owner-checked: it releases only that Run's reservation, never publishes history, and does not delete recorded evidence. Store implementations must return deep copies of snapshots.
+BeginRun is one atomic operation: create the Session if absent, verify the AgentID binding, reject an occupied Session or a duplicate RunID, record the Created Run (including the user message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. CommitRun checks identity, the active reservation, and the expected Run revision; it copies the supplied complete next snapshot and increments the Run revision, and a terminal commit also releases the reservation atomically. Terminal publication happens in the same transaction: on Completed the entire validated transcript is appended to Session history, and on Failed or Cancelled the frozen failure history policy is applied. No partial commits on error. The Run revision changes on each commit; the Session has no revision. AbortRun is idempotent and owner-checked: it releases only that Run's reservation, never publishes history, and does not delete recorded evidence. Store implementations must return deep copies of snapshots.
 
 ## 3. Lifecycle and phases
 

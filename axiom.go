@@ -5,13 +5,10 @@
 // execution limits, and events. Applications and optional extensions are
 // built on top of the kernel and evolve independently.
 //
-// This package defines the domain types and public port contracts agreed
-// in issue #4 from the accepted design proposal
-// (docs/proposals/0001-core-contracts.md), reconciled with the normative
-// execution specification (docs/spec.md). The concrete contracts are the
-// domain types in types.go, the typed errors in errors.go, and the
-// interfaces in ports.go. The execution engine, in-memory store, model
-// stream, and tool registry implementations follow in the later v0.0.1
-// issues (#5-#9) and are deliberately not part of this package yet, so
-// there is still no runnable kernel or released stable API.
+// The shared execution vocabulary lives in the domain package and the
+// port interfaces in the store, model, tool, and event packages, as
+// decided in docs/proposals/0002-package-architecture.md. This package
+// currently holds the public RunHandle interface; the execution engine
+// follows in issue #9, so there is still no runnable kernel or released
+// stable API.
 package axiom
