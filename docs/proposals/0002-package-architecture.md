@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/proposals/0002-package-architecture.md) · [Issue #15](https://github.com/rynvaro/axiom/issues/15)
 
-**Status: Proposed — discussion only.** This proposal is not an accepted ADR or an implementation authorization.
+**Status: Accepted — implementation authorized.** The maintainer adopted Alternative D in the explicit decision recorded in [Issue #15](https://github.com/rynvaro/axiom/issues/15#issuecomment-7314903248) on 2026-12-01. PR #16 merged the bilingual proposal document; the separate maintainer decision in Issue #15 is the approval and authorization for the implementation sequence.
 
 ## 1. Context and decision criteria
 
@@ -45,7 +45,7 @@ Existing `clone.go` owns deep-copy helpers for ToolDefinition, RunConfig, Step, 
 | C. Fully separate agent/session/run/message/model/tool/event packages | Clear names when the domains are genuinely independent; localized APIs. | Current RunConfig, Message, RunError, Usage and snapshots form a cohesive shared vocabulary. Splitting every noun produces excessive edges, aliases or tiny packages, and risks cycles. |
 | D. Shared execution-domain values plus focused port packages | Keeps tightly related cross-component values together; separates model/tool/store/event behavior; adapters need only the relevant port and shared values; root can remain the composition-facing API. | Additional import paths, public copy/history helpers where justified, migration of #4 and #5, more public surfaces to maintain. The package graph and usage examples must justify these costs. |
 
-**Recommendation for discussion: D.** Do not adopt this because it looks more modular; review the concrete graph and ownership below. If D cannot avoid duplicated types or public implementation-only helpers, simplify it, including falling back to A or B.
+**Accepted decision: Alternative D.** The maintainer approved this package architecture in the decision recorded in Issue #15 on 2026-12-01. The alternatives and trade-offs below remain part of the decision record; they are not an open request to restart the A/B/C/D comparison. Do not adopt this because it looks more modular; review the concrete graph and ownership below. If D cannot avoid duplicated types or public implementation-only helpers, simplify it, including falling back to A or B.
 
 Naming: prefer `domain` for the execution vocabulary if it remains cohesive, not because every project needs a domain layer. `schema` suggests data representation and is less clear for lifecycle semantics; `contracts`, `types`, `api` and `common` are not forbidden but do not by themselves establish ownership. Prefer short names that read well with exported declarations. See [Go package names](https://go.dev/blog/package-names) and [module layout](https://go.dev/doc/modules/layout). The exact name and public symbol naming are review decisions.
 
@@ -267,7 +267,7 @@ The following maps all existing exported declaration families in #4; members, co
 | Validate, Valid, IsTerminal, IsSuccessful, UsageSummary.Add | Remain on canonical owning types; preserve behavior |
 | Private clone/validation/publication helpers | Domain value methods/private helpers, port-owned validation or reusable store publication mechanism as appropriate; no blanket export |
 
-Migration order after maintainer acceptance:
+Approved migration order (maintainer decision recorded in Issue #15):
 1. Record the selected architecture and exact names/identity signatures in an ADR and reconcile EN/ZH normative specs, architecture diagrams, AGENTS and contributing instructions. Keep the old accepted proposal historically accurate with an explicit superseding link. Do not mark proposed features implemented. Coordinate #14 before changes.
 2. If moving contracts, land a focused contract migration PR from main before #14 relies on the new import paths. Coordinate the RunRef and Session revision refinement with #5; choose a single PR to own those contract changes, not two conflicting implementations. No adapter or engine expansion in that prerequisite. Update package GoDoc, contract tests, imports, README and examples. All tests should pass in each merged step.
 3. Rebase/update #14 on the agreed contract layout. Build MemoryStore in its chosen package; run the already required correctness regressions, independent Session lock tests, race tests and benchmarks. Keep existing engineering principles changes, resolving overlapping docs coherently. Review before merge.
@@ -286,4 +286,4 @@ Review questions:
 - D4: Is the RunRef field migration and removal of Session revision complete, without duplicate identity or ambiguity? Confirm exact names and API signatures before implementation.
 - D5: Which focused PR lands shared contracts first, and how does #14 rebase without losing its already-approved correctness requirements? Which changes are genuinely deferred to #6–#9?
 
-The contributor should challenge this proposal with code-based dependency evidence and at least one viable alternative, not treat the tree as a mandate. Acceptance requires maintainer agreement, an explicit recorded decision and bilingual documentation; a merge of this proposed document alone does not authorize source migration or close #15.
+The contributor should implement against this accepted baseline, not treat the illustrative tree as a mandate to create speculative packages. The maintainer decision and implementation authorization are recorded in Issue #15; PR #16 merged the bilingual proposal document but did not itself authorize source migration. This proposal is the accepted package-architecture baseline for the implementation sequence. Revisit a boundary only when concrete code or integration evidence exposes a problem, and record that focused change through an Issue/PR.
