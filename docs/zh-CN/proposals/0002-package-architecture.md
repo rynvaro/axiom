@@ -2,7 +2,7 @@
 
 [English](../../proposals/0002-package-architecture.md) · [Issue #15](https://github.com/rynvaro/axiom/issues/15)
 
-**状态：提议中，仅供讨论。** 本提案不是已接受的 ADR，也不是实施授权。
+**状态：已采纳，授权实施。** 维护者已于 2026-12-01 在 [Issue #15](https://github.com/rynvaro/axiom/issues/15#issuecomment-7314903248) 中正式采纳 Alternative D，并授权按既定顺序实施。PR #16 合并的是中英文提案文档；真正的架构批准和实施授权由 Issue #15 中单独记录的维护者决策完成。
 
 ## 1. 背景与决策标准
 
@@ -45,7 +45,7 @@ Axiom 是面向生产环境的可嵌入执行内核，不是演示项目。限�
 | C. 完全拆成 agent/session/run/message/model/tool/event | 在领域真正独立时命名清晰；API 局部化。 | 当前 RunConfig、Message、RunError、Usage 和快照构成内聚的共享词汇。每个名词单独拆包会产生过多依赖、别名或微型包，且存在循环风险。 |
 | D. 共享执行领域值 + 聚焦的端口包 | 紧密关联的跨组件值集中；拆分 model/tool/store/event 行为；适配器只依赖相关端口及共享值；根包保留面向组装的 API。 | 增加导入路径、合理范围内的公共拷贝/历史辅助机制、#4 和 #5 迁移成本、更多需维护的公共 API。必须通过依赖图和使用示例证明这些成本合理。 |
 
-**讨论推荐：D。** 不要因其看起来更模块化而采用；审查下文的实际依赖图与所有权。若 D 无法避免重复类型或仅服务于实现的公共辅助方法，应简化，必要时回退至 A 或 B。
+**已采纳决策：Alternative D。** 维护者已于 2026-12-01 在 Issue #15 中正式批准该包架构。下文保留各方案的比较与取舍，作为决策依据；不再将 A/B/C/D 的选择视为尚未解决的问题。 不要因其看起来更模块化而采用；审查下文的实际依赖图与所有权。若 D 无法避免重复类型或仅服务于实现的公共辅助方法，应简化，必要时回退至 A 或 B。
 
 命名：如果执行词汇保持内聚，倾向 `domain`，而不是认为所有项目都必须存在领域层。`schema` 更偏数据表示，对生命周期语义不够明确；`contracts`、`types`、`api` 和 `common` 并非禁止，但名称本身不能建立所有权。优先选择与导出声明组合后可读的短名称。参见 [Go 包命名](https://go.dev/blog/package-names)和[模块布局](https://go.dev/doc/modules/layout)。确切命名与公共符号名称属于审查决策。
 
@@ -267,7 +267,7 @@ func (echo) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
 | Validate、Valid、IsTerminal、IsSuccessful、UsageSummary.Add | 保留在权威所属类型上；保持行为 |
 | 私有 clone/validation/publication 辅助方法 | 按职责归属 domain 值方法/私有辅助方法、端口拥有的校验或共享 store 发布机制；不一概公开 |
 
-维护者接受后迁移顺序：
+已批准的迁移顺序（维护者决策记录于 Issue #15）：
 1. 在 ADR 中记录选定架构与确切命名/身份签名，并协调更新中英文规范、架构图、AGENTS 和贡献指南。保持旧已接受提案的历史准确性并明确链接取代它的新决策。不要将计划功能标为已实现。变更前协调 #14。
 2. 若迁移契约，从 main 创建聚焦的契约迁移 PR，在 #14 依赖新导入路径之前合并。与 #5 协调 RunRef 和 Session revision 调整，明确由单个 PR 拥有这些契约变更，避免两套冲突实现。该前置 PR 不扩展适配器或引擎。更新 Package GoDoc、契约测试、导入、README 和示例。每个已合并步骤都应通过测试。
 3. 按约定的契约布局 Rebase/更新 #14。在选定 Package 中实现 MemoryStore；执行已要求的正确性回归、Session 独立锁测试、Race 测试及 Benchmark。保留已有工程原则变更，协调重叠文档。审查后再合并。
@@ -286,4 +286,4 @@ func (echo) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
 - D4：RunRef 字段迁移与删除 Session revision 是否完整，是否没有重复身份或歧义？实施前确认确切命名与 API 签名。
 - D5：哪一个聚焦 PR 先合并共享契约，#14 如何 Rebase 且不丢失已确认的正确性要求？哪些变更确实推迟到 #6–#9？
 
-开发者应以基于代码的依赖证据和至少一种可行备选方案质疑本提案，而不是把目录树当成指令。接受提案需要维护者认可、明确记录的决策及双语文档；单独合并这份拟议文档不授权源码迁移，也不关闭 #15。
+开发者应以已采纳的架构为实施基线，但目录树仍是目标结构，不意味着必须创建没有实际职责的推测性包。维护者决策及实施授权已记录在 Issue #15；PR #16 合并的是中英文提案文档，本身并未单独授权源码迁移。本提案现作为后续实施的正式包架构基线。只有当具体代码或集成证据暴露问题时，才通过独立 Issue/PR 讨论有针对性的边界调整。
