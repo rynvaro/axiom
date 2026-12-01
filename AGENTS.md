@@ -6,6 +6,12 @@ These rules apply to humans and coding agents throughout this repository. Englis
 
 Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout follows the accepted proposal 0002 (docs/proposals/0002-package-architecture.md): domain, store, model, tool, event, and the root axiom package. Review public package boundaries before changing them. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
 
+## Engineering principles
+
+- Axiom is a production-oriented, embeddable execution kernel, not a demo or proof of concept. An early version limits feature scope, not the quality of the mechanisms it implements. Design for correctness, isolation, reliability, resource bounds, maintainability and real integration; state unsupported operational guarantees explicitly. Do not claim production readiness merely because these principles are adopted.
+- **Eliminate complexity through design rather than adding code to manage complexity that could have been avoided.** Revisit identity, ownership, transaction boundaries and dependency direction when a design creates unnecessary coordination, duplicated state or corrective branches. Prefer a coherent root-cause correction over accumulating patches. Record trade-offs; do not replace avoidable complexity with speculative abstractions or unmeasured optimization.
+- Keep logical components cohesive. Within one Go package, prefer component-prefixed implementation and test filenames (for example, `store_memory.go` and `store_memory_test.go`); separate substantial reusable logic by responsibility. Do not create packages or directories merely for appearance. Review actual import boundaries before splitting packages.
+
 ## Architectural rules
 
 - Keep Axiom an independent, embeddable execution kernel. No business logic, UI, HTTP/SSE server, MCP client, RAG, memory database or multi-agent scheduler in core.
@@ -44,6 +50,7 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 ## Review checklist
 
 - Does this belong inside the kernel?
+- Does the design eliminate avoidable complexity at its source, and are its correctness and operational limitations explicit?
 - Does it preserve dependency direction and state invariants?
 - Do package imports follow the standing rules (domain imports only the standard library; the kernel never imports adapters)?
 - Are cancellation, failures, limits and streaming edge cases tested?

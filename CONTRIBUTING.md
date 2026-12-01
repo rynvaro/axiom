@@ -10,6 +10,14 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 For a bug or small change, open or claim an issue with reproducible behavior and a bounded scope. For a new public contract or architectural change, open a design discussion first, propose alternatives and obtain maintainer agreement before implementation. Keep business-specific features and concrete integrations outside the kernel.
 
+## Engineering principles
+
+Axiom is a production-oriented execution kernel, not a demo or proof of concept. Early releases deliberately limit features, not the quality of the mechanisms they implement. Prioritize correctness, isolation, reliability, resource bounds, maintainability and real integration; explicitly document unsupported operational guarantees. This is a design standard, not a claim that the current version is production-ready.
+
+**Eliminate complexity through design rather than adding code to manage complexity that could have been avoided.** Revisit identity, ownership, transaction boundaries and dependencies when they create unnecessary coordination, duplicated state or corrective branches. Prefer coherent root-cause corrections over accumulating patches; avoid speculative abstractions and unmeasured optimization. Explain the trade-offs in design reviews.
+
+Keep components cohesive. Prefer component-prefixed implementation and test filenames within a Go package; split packages only when actual dependency boundaries justify it. See [AGENTS.md](AGENTS.md#engineering-principles).
+
 ## Coding conventions
 
 Follow the coding conventions in [AGENTS.md](AGENTS.md). Use English for identifiers, comments, GoDoc, developer-facing errors/logs, and by default for commits, issues and PRs. Use idiomatic Go documentation and gofmt.
