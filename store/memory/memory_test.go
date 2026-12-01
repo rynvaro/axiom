@@ -406,6 +406,62 @@ func TestMemoryStoreFirstCreationCancellation(t *testing.T) {
 	}
 }
 
+func TestMemoryStoreLoadCancellationWhileWaiting(t *testing.T) {
+	ctx := context.Background()
+	st := New().(*Store)
+	mustBeginRun(t, st, "sess-a", "run-1")
+	entry := st.getEntry("sess-a")
+	if entry == nil {
+		t.Fatal("sess-a entry should exist")
+	}
+	if err := entry.lock.lock(ctx); err != nil {
+		t.Fatalf("holding sess-a lock should not fail: %v", err)
+	}
+	// A LoadRun and a LoadSession on the same Session both block on
+	// the entry lock; cancelling their context must return promptly
+	// without a snapshot.
+	cctx, cancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	sessDone := make(chan error, 1)
+	go func() {
+		_, err := st.LoadRun(cctx, domain.RunRef{SessionID: "sess-a", RunID: "run-1"})
+		runDone <- err
+	}()
+	go func() {
+		_, err := st.LoadSession(cctx, "sess-a")
+		sessDone <- err
+	}()
+	// Wait until both callers have entered the lock wait path, then
+	// cancel: no sleep, the test proceeds only after observing the
+	// waiters, so the cancellation provably lands while they wait.
+	deadline := time.Now().Add(5 * time.Second)
+	for entry.lock.waiters() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the loads never entered the lock wait path")
+		}
+		runtime.Gosched()
+	}
+	cancel()
+	for _, c := range []struct {
+		name string
+		done chan error
+	}{{"LoadRun", runDone}, {"LoadSession", sessDone}} {
+		select {
+		case err := <-c.done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s error = %v, want context.Canceled", c.name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("cancelled %s did not return", c.name)
+		}
+	}
+	entry.lock.unlock()
+	// The stored state is unchanged and readable afterwards.
+	if _, err := st.LoadRun(ctx, domain.RunRef{SessionID: "sess-a", RunID: "run-1"}); err != nil {
+		t.Errorf("LoadRun after cancellation should not fail: %v", err)
+	}
+}
+
 func TestMemoryStoreNoEmptySessionAfterCancelledAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

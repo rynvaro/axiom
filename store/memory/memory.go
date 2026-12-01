@@ -466,6 +466,13 @@ func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnaps
 	if err := entry.lock.lock(ctx); err != nil {
 		return domain.RunSnapshot{}, err
 	}
+	// Recheck cancellation after acquiring the lock: the lock
+	// acquisition can win the select even when ctx.Done() is ready,
+	// so a cancelled read must not return a snapshot.
+	if err := ctx.Err(); err != nil {
+		entry.lock.unlock()
+		return domain.RunSnapshot{}, err
+	}
 	stored, exists := entry.runs[ref.RunID]
 	entry.lock.unlock()
 	if !exists {
@@ -489,6 +496,13 @@ func (s *Store) LoadSession(ctx context.Context, sessionID string) (domain.Sessi
 		return domain.SessionSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
 	}
 	if err := entry.lock.lock(ctx); err != nil {
+		return domain.SessionSnapshot{}, err
+	}
+	// Recheck cancellation after acquiring the lock: the lock
+	// acquisition can win the select even when ctx.Done() is ready,
+	// so a cancelled read must not return a snapshot.
+	if err := ctx.Err(); err != nil {
+		entry.lock.unlock()
 		return domain.SessionSnapshot{}, err
 	}
 	stored := entry.session

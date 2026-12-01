@@ -159,12 +159,13 @@ func scanTranscript(transcript []domain.Message, runID string) (prefix []domain.
 				if seenIDs[next.ID] {
 					return truncate(i, fmt.Sprintf("tool result %q repeats a Message ID in this Run", next.ID))
 				}
+				// Record each result's ID immediately, so a second
+				// result in the same batch with the same ID is
+				// caught here instead of passing as unseen.
+				seenIDs[next.ID] = true
 			}
 			prefix = append(prefix, msg)
 			prefix = append(prefix, transcript[i+1:end]...)
-			for j := i + 1; j < end; j++ {
-				seenIDs[transcript[j].ID] = true
-			}
 			i = end - 1
 		default:
 			// A tool message outside its batch, or any other role,
