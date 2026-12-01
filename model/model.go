@@ -90,10 +90,10 @@ type Request struct {
 	Tools []domain.ToolDefinition
 	// FailureNotices are the typed failure notices published to the
 	// Session, passed to the model so it can see that a previous Run
-	// ended abnormally. A notice carries at least the prior Run ID, its
-	// terminal status, a safe error code and message, a chronological
-	// anchor, and an incomplete-batch warning. Notices are passed in
-	// publication order, as explicitly labeled kernel-origin,
+	// ended abnormally. A notice carries at least the prior Run's
+	// complete Ref, its terminal status, a safe error code and message,
+	// a chronological anchor, and an incomplete-batch warning. Notices
+	// are passed in publication order, as explicitly labeled kernel-origin,
 	// non-privileged runtime data: never as a fabricated assistant
 	// answer, a tool result, an actual user utterance, or a system
 	// instruction.

@@ -189,10 +189,13 @@ func TestSessionSnapshotSerializationRoundTrip(t *testing.T) {
 	snapshot := domain.SessionSnapshot{
 		ID: "sess-1", AgentID: "agent-1",
 		History: []domain.Message{
-			{ID: "msg-1", RunID: "run-1", Role: domain.MessageRoleUser, Text: "hi"},
+			{ID: "msg-0", RunID: "run-0", Role: domain.MessageRoleUser, Text: "hi"},
+			{ID: "msg-1", RunID: "run-1", Role: domain.MessageRoleUser, Text: "next"},
 		},
 		FailureNotices: []domain.RunFailureNotice{
 			{
+				// AfterMessageID anchors to the last retained message of
+				// the failed Run run-0, not to the later run-1 message.
 				Ref: domain.RunRef{SessionID: "sess-1", RunID: "run-0"}, AfterMessageID: "msg-0",
 				Status:              domain.RunStatusFailed,
 				Failure:             &domain.RunError{Code: domain.ErrorInternal, Message: "boom"},
@@ -210,5 +213,16 @@ func TestSessionSnapshotSerializationRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(snapshot, decoded) {
 		t.Errorf("JSON round trip changed the snapshot:\n got %+v\nwant %+v", decoded, snapshot)
+	}
+	// The notice's anchor must name a message of the same Run the notice
+	// identifies.
+	anchored := false
+	for _, m := range decoded.History {
+		if m.ID == decoded.FailureNotices[0].AfterMessageID && m.RunID == decoded.FailureNotices[0].Ref.RunID {
+			anchored = true
+		}
+	}
+	if !anchored {
+		t.Errorf("failure notice AfterMessageID %q does not anchor to a message of Run %q", decoded.FailureNotices[0].AfterMessageID, decoded.FailureNotices[0].Ref.RunID)
 	}
 }

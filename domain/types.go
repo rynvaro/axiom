@@ -424,8 +424,9 @@ type RunFailureNotice struct {
 	// Ref is the complete identity of the failed Run.
 	Ref RunRef
 	// AfterMessageID anchors the notice chronologically: it is the ID of
-	// the last published message before the failed Run, or empty when
-	// there was none.
+	// the last retained message of the failed Run identified by Ref, or
+	// empty when that Run retained no message. It never refers to a
+	// message from another Run.
 	AfterMessageID string
 	// Status is the terminal status of the failed Run (Failed or
 	// Cancelled).
@@ -456,7 +457,8 @@ type SessionSnapshot struct {
 	// Session.
 	History []Message
 	// FailureNotices are the typed failure notices published to the
-	// Session, in publication order.
+	// Session, in publication order. Each notice identifies its failed
+	// Run by its complete Ref; see RunFailureNotice.
 	FailureNotices []RunFailureNotice
 }
 

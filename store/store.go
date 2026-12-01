@@ -19,8 +19,10 @@ type Commit struct {
 }
 
 // Store is the persistence port for Sessions and Runs. All writes are
-// revision-checked and atomic: a commit applies the Run and Session
-// changes together or not at all, with no partial mutations on error.
+// atomic: a commit applies the Run and Session changes together or not
+// at all, with no partial mutations on error. Only CommitRun is
+// revision-checked: it applies only when the stored Run revision
+// matches ExpectedRunRevision; see Store.
 // The in-memory implementation is issue #5; durable transaction
 // semantics are deferred.
 //
@@ -34,7 +36,7 @@ type Commit struct {
 type Store interface {
 	// BeginRun is one atomic operation: create the Session if absent,
 	// verify the AgentID binding, reject an occupied Session or a
-	// duplicate RunID, record the Created Run (including the user
+	// duplicate RunID within the same Session, record the Created Run (including the user
 	// message), reserve the Session by RunID, and return snapshots with an assigned Run revision. No partial mutations on error. A shared Store
 	// must coordinate all callers, including multiple engine instances.
 	// Different Sessions may execute concurrently.

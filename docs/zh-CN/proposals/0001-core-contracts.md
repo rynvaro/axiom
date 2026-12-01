@@ -4,7 +4,7 @@
 
 **状态：维护者已接受（PR #12，2026-12-01 合并）。** 本提案现为历史文档；权威规范是 [docs/spec.md](../spec.md)（及其中文译本），已在 Issue #4 中与本提案对齐。确切的已批准 Go 签名记录在根包的代码与 GoDoc 中。#4 期间所做的签名细化见文末的验收说明。
 
-**部分内容已被[提案 0002](0002-package-architecture.md)（包架构与公开 API 组织，PR #16 接受）取代：** 单一根包布局与基于 RunID 的身份字段，已由 `domain`、`store`、`model`、`tool`、`event` 包与 RunRef 字段映射取代。核心契约决策 D1–D6 仍然成立；确切的已批准 Go 签名现记录在这些包及其 GoDoc 中，不只在根包。
+**部分内容已被[提案 0002](0002-package-architecture.md)（包架构与公开 API 组织，维护者决定见 Issue #15，PR #16 合并的是提案文档）取代：** 单一根包布局与基于 RunID 的身份字段，已由 `domain`、`store`、`model`、`tool`、`event` 包与 RunRef 字段映射取代。核心契约决策 D1–D6 仍然成立；确切的已批准 Go 签名现记录在这些包及其 GoDoc 中，不只在根包。
 
 ## 1. 范围与决策摘要
 

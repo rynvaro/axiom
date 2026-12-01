@@ -12,7 +12,7 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Establish contributor workflow and issue/PR templates.
 - [x] Choose Go, module path and minimum toolchain version ([ADR 0001](decisions/0001-go.md)).
 - [x] Review and agree source/package layout and concrete API contracts in #3/#4.
-- [x] Decide the Go package boundaries and public API organization in #15 ([proposal 0002](proposals/0002-package-architecture.md), accepted in PR #16).
+- [x] Decide the Go package boundaries and public API organization in #15 ([proposal 0002](proposals/0002-package-architecture.md), accepted by the maintainer decision in Issue #15; PR #16 merged the proposal document).
 - [x] Split implementation into small issues with tests and acceptance criteria ([v0.0.1 tracker #1](https://github.com/rynvaro/axiom/issues/1)).
 
 ## v0.0.1 — minimal runnable kernel

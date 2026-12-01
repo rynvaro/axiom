@@ -4,7 +4,7 @@
 
 **Status: Accepted by the maintainer (PR #12, merged 2026-12-01).** This proposal is now historical; the normative specification is [docs/spec.md](../spec.md) (and its Chinese translation), reconciled with this proposal in issue #4. The exact approved Go signatures are recorded in the code and GoDoc of the root package. See the acceptance note at the end of this document for the signature refinements made during #4.
 
-**Superseded in part by [Proposal 0002](0002-package-architecture.md) (package architecture and public API organization, accepted in PR #16):** the single root package layout and the RunID-based identity fields are replaced by the `domain`, `store`, `model`, `tool`, and `event` packages and the RunRef field mapping. The core contract decisions D1–D6 stand; the exact approved Go signatures now live in those packages and their GoDoc, not only in the root package.
+**Superseded in part by [Proposal 0002](0002-package-architecture.md) (package architecture and public API organization, accepted by the maintainer decision in Issue #15; PR #16 merged the proposal document):** the single root package layout and the RunID-based identity fields are replaced by the `domain`, `store`, `model`, `tool`, and `event` packages and the RunRef field mapping. The core contract decisions D1–D6 stand; the exact approved Go signatures now live in those packages and their GoDoc, not only in the root package.
 
 ## 1. Scope and decision summary
 

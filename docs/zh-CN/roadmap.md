@@ -12,7 +12,7 @@
 - [x] 建立贡献流程与 Issue/PR 模板。
 - [x] 确定 Go、Module 路径与最低工具链版本（[ADR 0001](decisions/0001-go.md)）。
 - [x] 在 #3/#4 审议源码/包布局和具体 API 契约。
-- [x] 在 #15 决定 Go 包边界与公开 API 组织（[提案 0002](proposals/0002-package-architecture.md)，PR #16 接受）。
+- [x] 在 #15 决定 Go 包边界与公开 API 组织（[提案 0002](proposals/0002-package-architecture.md)，维护者决定见 Issue #15，PR #16 合并的是提案文档）。
 - [x] 拆分小型 Issue，明确测试与验收（[v0.0.1 跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1)）。
 
 ## v0.0.1：最小可运行内核
