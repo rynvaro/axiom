@@ -19,22 +19,26 @@ const toolSchemaURL = "https://axiom.invalid/tool-schema"
 
 // Prepare validates def and compiles its input schema into a
 // PreparedValidator, so the Engine can validate many calls against
-// one definition without re-parsing or re-compiling it. The
-// definition is validated first (domain invariants, strict parsing,
-// the subset allowlist, the resource bounds), then compiled once by
-// the JSON Schema library; the returned validator is used for every
-// call of that Run. The PreparedValidator holds the compiled schema
-// and an owned copy of the definition; it must not be stored in a
-// snapshot, shared across Runs through a global cache, or retained
-// after the Run ends. The library's types and errors never escape
-// this package: compilation and validation failures are reported as
-// plain errors with safe messages.
+// one definition without re-parsing or re-compiling it. The size
+// bound is checked first, before any validation that parses the
+// schema, so an oversized schema is a resource-limit failure even
+// when it is also malformed, and never incurs the parsing work the
+// bound exists to prevent. The definition is then validated
+// (domain invariants, strict parsing, the subset allowlist) and
+// compiled once by the JSON Schema library; the returned validator
+// is used for every call of that Run. The PreparedValidator holds
+// the compiled schema and an owned copy of the definition; it must
+// not be stored in a snapshot, shared across Runs through a global
+// cache, or retained after the Run ends. The library's types and
+// errors never escape this package: compilation and validation
+// failures are reported as fixed safe messages, and only a
+// resource-limit failure is distinguishable with errors.Is.
 func Prepare(def domain.ToolDefinition) (*PreparedValidator, error) {
+	if err := checkSize(len(def.InputSchema), maxSchemaSize, "tool schema"); err != nil {
+		return nil, err
+	}
 	if err := def.Validate(); err != nil {
 		return nil, fmt.Errorf("tool: invalid definition: %w", err)
-	}
-	if err := checkSize(def.InputSchema, maxSchemaSize, "tool schema"); err != nil {
-		return nil, err
 	}
 	value, err := parseStrictJSON(def.InputSchema)
 	if err != nil {
@@ -46,11 +50,11 @@ func Prepare(def domain.ToolDefinition) (*PreparedValidator, error) {
 	compiler := santhosh.NewCompiler()
 	compiler.DefaultDraft(santhosh.Draft2020)
 	if err := compiler.AddResource(toolSchemaURL, value.toAny()); err != nil {
-		return nil, fmt.Errorf("tool: invalid definition: schema cannot be compiled: %w", err)
+		return nil, fmt.Errorf("tool: invalid definition: schema cannot be compiled")
 	}
 	schema, err := compiler.Compile(toolSchemaURL)
 	if err != nil {
-		return nil, fmt.Errorf("tool: invalid definition: schema cannot be compiled: %w", err)
+		return nil, fmt.Errorf("tool: invalid definition: schema cannot be compiled")
 	}
 	definition := def
 	definition.InputSchema = append([]byte(nil), def.InputSchema...)
@@ -85,7 +89,7 @@ func (p *PreparedValidator) Definition() domain.ToolDefinition {
 // against ErrResourceLimit. The Engine maps the error to a
 // tool_rejected result and never invokes the executor for the call.
 func (p *PreparedValidator) ValidateArguments(args string) error {
-	if err := checkSize([]byte(args), maxArgumentsSize, "tool arguments"); err != nil {
+	if err := checkSize(len(args), maxArgumentsSize, "tool arguments"); err != nil {
 		return err
 	}
 	value, err := parseStrictJSON([]byte(args))

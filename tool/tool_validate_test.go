@@ -3,6 +3,7 @@ package tool_test
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/rynvaro/axiom/domain"
@@ -365,6 +366,15 @@ func TestValidateResourceLimits(t *testing.T) {
 	if err := tool.ValidateDefinition(oversizedSchema); !errors.Is(err, tool.ErrResourceLimit) {
 		t.Errorf("oversized schema error = %v, want a resource-limit error", err)
 	}
+	// The size bound is checked before the schema is parsed at
+	// all: an oversized schema is a resource-limit failure even
+	// when it is also malformed, not an invalid-input error from
+	// the domain validation that would otherwise unmarshal it
+	// first.
+	oversizedInvalidSchema := calculatorDef(`{"type": "object", "description": "` + strings.Repeat("x", 70*1024))
+	if err := tool.ValidateDefinition(oversizedInvalidSchema); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("oversized malformed schema error = %v, want a resource-limit error", err)
+	}
 	def := calculatorDef(`{"type": "object", "properties": {"a": {"type": "string"}}}`)
 	oversizedArgs := `{"a": "` + strings.Repeat("x", 1024*1024+1) + `"}`
 	if err := tool.ValidateArguments(def, oversizedArgs); !errors.Is(err, tool.ErrResourceLimit) {
@@ -391,6 +401,51 @@ func TestValidateResourceLimits(t *testing.T) {
 	}
 	if err := tool.ValidateArguments(intDef, `{"a": 1e308}`); err != nil {
 		t.Errorf("1e308 should validate as an integer: %v", err)
+	}
+	// A number literal beyond the digit bound is a resource-limit
+	// failure, including exponent-free integers and fractions; a
+	// literal at the bound is a valid integer.
+	if err := tool.ValidateArguments(intDef, `{"a": `+strings.Repeat("9", 100)+`}`); err != nil {
+		t.Errorf("100-digit integer should validate: %v", err)
+	}
+	if err := tool.ValidateArguments(intDef, `{"a": `+strings.Repeat("9", 1000)+`}`); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("overlong integer error = %v, want a resource-limit error", err)
+	}
+	if err := tool.ValidateArguments(intDef, `{"a": 0.`+strings.Repeat("0", 1000)+`1}`); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("overlong fraction error = %v, want a resource-limit error", err)
+	}
+}
+
+func TestValidateArgumentsLongDuplicateKey(t *testing.T) {
+	// A parse failure must never echo untrusted input: a long
+	// duplicate key is reported with a fixed bounded message, not
+	// with the key itself. The same holds on the definition path.
+	longKey := strings.Repeat("k", 10*1024)
+	def := calculatorDef(`{"type": "object"}`)
+	args := `{"` + longKey + `": 1, "` + longKey + `": 2}`
+	err := tool.ValidateArguments(def, args)
+	if err == nil {
+		t.Fatal("duplicate long key should fail")
+	}
+	if errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("duplicate-key error = %v, want a parse failure, not a resource-limit error", err)
+	}
+	if len(err.Error()) > 200 {
+		t.Errorf("duplicate-key error is %d bytes, want a bounded message", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), longKey[:100]) {
+		t.Error("duplicate-key error echoes the key")
+	}
+	badSchema := calculatorDef(`{"type": "object", "` + longKey + `": "x", "` + longKey + `": "y"}`)
+	err = tool.ValidateDefinition(badSchema)
+	if err == nil {
+		t.Fatal("duplicate long key in a schema should fail")
+	}
+	if len(err.Error()) > 200 {
+		t.Errorf("duplicate-key error is %d bytes, want a bounded message", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), longKey[:100]) {
+		t.Error("duplicate-key error echoes the key")
 	}
 }
 
@@ -420,6 +475,45 @@ func TestPrepareReuse(t *testing.T) {
 	if string(again.InputSchema) != `{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}` {
 		t.Errorf("mutating a returned definition must not affect the validator: %q", again.InputSchema)
 	}
+	// Mutating the definition the validator was prepared from
+	// must not affect it either: the validator holds its own copy
+	// of the schema bytes, not an alias of the caller's slice.
+	def.InputSchema[0] = 'X'
+	if err := prepared.ValidateArguments(`{"a": 3}`); err != nil {
+		t.Errorf("mutating the original definition must not affect the validator: %v", err)
+	}
+	if again := prepared.Definition(); string(again.InputSchema) != `{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}` {
+		t.Errorf("mutating the original definition must not affect Definition(): %q", again.InputSchema)
+	}
+}
+
+func TestPreparedValidatorConcurrentValidate(t *testing.T) {
+	// The prepared validator is safe for concurrent use through
+	// the public path: many goroutines validating at once must all
+	// see correct results, with no data race.
+	def := calculatorDef(`{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}`)
+	prepared, err := tool.Prepare(def)
+	if err != nil {
+		t.Fatalf("Prepare should not fail: %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if err := prepared.ValidateArguments(`{"a": 1}`); err != nil {
+					t.Errorf("valid arguments should pass: %v", err)
+					return
+				}
+				if err := prepared.ValidateArguments(`{"a": "x"}`); err == nil {
+					t.Error("invalid arguments should fail")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestPrepareCustomRegistryDefinition(t *testing.T) {

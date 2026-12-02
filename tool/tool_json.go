@@ -22,7 +22,8 @@ import (
 // numeric equality is mathematical, and decoding through float64
 // would merge distinct integers and round near-integers into each
 // other. A number literal whose exponent exceeds maxNumberExponent
-// is rejected as a resource-limit failure, not as invalid JSON.
+// or whose digit count exceeds maxNumberDigits is rejected as a
+// resource-limit failure, not as invalid JSON.
 type jsonValue struct {
 	kind    jsonValueKind
 	boolean bool
@@ -76,10 +77,16 @@ func (v jsonValue) toAny() any {
 // parseStrictJSON parses exactly one JSON value, rejecting malformed
 // JSON, invalid UTF-8, trailing values, duplicate object keys at
 // any depth, nesting deeper than maxJSONDepth, and number literals
-// beyond maxNumberExponent. It is built on json.Decoder tokens so
-// the JSON grammar itself stays the standard library's; the
-// duplicate-key tracking, the UTF-8 check, and the resource bounds
-// are the parts encoding/json does not provide.
+// beyond maxNumberExponent or maxNumberDigits. It is built on
+// json.Decoder tokens so the JSON grammar itself stays the standard
+// library's; the duplicate-key tracking, the UTF-8 check, and the
+// resource bounds are the parts encoding/json does not provide.
+//
+// Parse failures are fixed messages with no input-derived content:
+// the decoder's error text is not wrapped (it can echo input), and
+// a duplicate key is reported without the key, which is untrusted
+// input that may be large. A resource-limit failure is the one
+// exception: it names the bound, never the input.
 func parseStrictJSON(data []byte) (jsonValue, error) {
 	if !utf8.Valid(data) {
 		return jsonValue{}, fmt.Errorf("tool: invalid UTF-8 in JSON input")
@@ -96,7 +103,7 @@ func parseStrictJSON(data []byte) (jsonValue, error) {
 		if err == nil {
 			return jsonValue{}, fmt.Errorf("tool: trailing JSON value")
 		}
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	return value, nil
 }
@@ -110,7 +117,7 @@ func parseStrictValue(dec *json.Decoder, depth int) (jsonValue, error) {
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	switch t := tok.(type) {
 	case json.Delim:
@@ -120,31 +127,45 @@ func parseStrictValue(dec *json.Decoder, depth int) (jsonValue, error) {
 		case '[':
 			return parseStrictArray(dec, depth)
 		default:
-			return jsonValue{}, fmt.Errorf("tool: invalid JSON: unexpected delimiter %q", t)
+			return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 		}
 	case nil:
 		return jsonValue{kind: jsonNull}, nil
 	case bool:
 		return jsonValue{kind: jsonBool, boolean: t}, nil
 	case json.Number:
-		if err := checkNumberExponent(t); err != nil {
+		if err := checkNumberLiteral(t); err != nil {
 			return jsonValue{}, err
 		}
 		return jsonValue{kind: jsonNumber, number: t}, nil
 	case string:
 		return jsonValue{kind: jsonString, str: t}, nil
 	default:
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: unexpected token %T", tok)
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 }
 
-// checkNumberExponent rejects a number literal whose exponent
-// exceeds maxNumberExponent in magnitude. The check runs before the
-// literal is used anywhere, so an absurd exponent can never make
-// exact-number work unbounded. A literal without an exponent, or
-// with an exponent inside the bound, always passes.
-func checkNumberExponent(number json.Number) error {
+// checkNumberLiteral rejects a number literal whose exponent exceeds
+// maxNumberExponent in magnitude or whose digit count exceeds
+// maxNumberDigits. Both checks run before the literal is used
+// anywhere, so an extreme literal can never make exact-number work
+// unbounded: the exponent bound covers exponent notation, and the
+// digit bound covers the significand, which the exponent bound
+// alone does not (a million-digit exponent-free fraction is inside
+// the argument size bound yet costs the validator exact-arithmetic
+// work proportional to its length). A literal without an exponent,
+// or inside both bounds, always passes.
+func checkNumberLiteral(number json.Number) error {
 	literal := number.String()
+	digits := 0
+	for i := 0; i < len(literal); i++ {
+		if literal[i] >= '0' && literal[i] <= '9' {
+			digits++
+		}
+	}
+	if digits > maxNumberDigits {
+		return fmt.Errorf("%w: number literal exceeds %d digits", ErrResourceLimit, maxNumberDigits)
+	}
 	i := strings.IndexAny(literal, "eE")
 	if i < 0 {
 		return nil
@@ -161,14 +182,14 @@ func parseStrictObject(dec *json.Decoder, depth int) (jsonValue, error) {
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
+			return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return jsonValue{}, fmt.Errorf("tool: invalid JSON: object key must be a string")
+			return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 		}
 		if _, duplicate := object[key]; duplicate {
-			return jsonValue{}, fmt.Errorf("tool: duplicate object key %q", key)
+			return jsonValue{}, fmt.Errorf("tool: duplicate object key")
 		}
 		value, err := parseStrictValue(dec, depth+1)
 		if err != nil {
@@ -178,10 +199,10 @@ func parseStrictObject(dec *json.Decoder, depth int) (jsonValue, error) {
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: expected object close")
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	return jsonValue{kind: jsonObject, object: object}, nil
 }
@@ -197,10 +218,10 @@ func parseStrictArray(dec *json.Decoder, depth int) (jsonValue, error) {
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != ']' {
-		return jsonValue{}, fmt.Errorf("tool: invalid JSON: expected array close")
+		return jsonValue{}, fmt.Errorf("tool: invalid JSON")
 	}
 	return jsonValue{kind: jsonArray, array: array}, nil
 }

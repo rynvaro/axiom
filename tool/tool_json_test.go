@@ -158,3 +158,36 @@ func TestParseStrictJSONExponentLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStrictJSONNumberDigitLimit(t *testing.T) {
+	// A literal at the digit bound parses; beyond it the literal
+	// is a resource-limit failure. The exponent bound alone does
+	// not cover this: an exponent-free literal with hundreds of
+	// thousands of digits is inside the argument size bound yet
+	// costs the validator exact-arithmetic work proportional to
+	// its length. The digit count includes every digit character
+	// in the literal, so "1." + 99 digits is 100 digits and
+	// "0." + 98 zeros + "1" is 100 digits.
+	for _, input := range []string{
+		`{"a": ` + strings.Repeat("9", 100) + `}`,
+		`{"a": 1.` + strings.Repeat("9", 99) + `}`,
+		`{"a": 0.` + strings.Repeat("0", 98) + `1}`,
+	} {
+		if _, err := parseStrictJSON([]byte(input)); err != nil {
+			t.Errorf("parseStrictJSON(%q) should pass: %v", input, err)
+		}
+	}
+	for _, input := range []string{
+		`{"a": ` + strings.Repeat("9", 101) + `}`,
+		`{"a": 0.` + strings.Repeat("0", 1000) + `1}`,
+	} {
+		_, err := parseStrictJSON([]byte(input))
+		if err == nil {
+			t.Errorf("parseStrictJSON(%q) should fail", input)
+			continue
+		}
+		if !errors.Is(err, ErrResourceLimit) {
+			t.Errorf("parseStrictJSON(%q) error = %v, want a resource-limit error", input, err)
+		}
+	}
+}
