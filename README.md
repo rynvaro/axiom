@@ -16,6 +16,140 @@ Axiom is an independently versioned, embeddable agent execution kernel. It owns 
 
 Inspired by the separation of mechanism and policy in operating-system kernels, Axiom is not a complete agent application, a UI, a hosted service or a full orchestration framework. Applications and optional extensions are built on top of the kernel and evolve independently.
 
+## Quick Start
+
+### Try the offline example
+
+Requires **Go 1.26+**. Module: `github.com/rynvaro/axiom`. First-time toolchain and dependency downloads may require network access. The example itself needs neither network access nor an API key.
+
+```sh
+git clone https://github.com/rynvaro/axiom.git
+cd axiom
+go run ./examples/calculator
+```
+
+Selected output (other events omitted):
+
+```text
+...
+[5] tool.started call-1
+[6] tool.completed call-1
+...
+[8] message.delta "12 + 30 = "
+[9] message.delta "42."
+...
+[12] run.completed
+final: 12 + 30 = 42.
+```
+
+The scripted model requests a calculator call, Axiom executes it, and the model streams the answer. Token counts in the full output are scripted, not measured provider usage. With dependencies available locally, use `GOPROXY=off go run ./examples/calculator` to check offline execution.
+
+[Complete runnable example →](examples/calculator/main.go)
+
+### Integrate Axiom
+
+![Axiom public API usage](docs/assets/diagrams/usage.svg)
+
+The host supplies a `model.Model`, a `tool.Registry`, and a `store.Store`; Axiom runs the execution loop. The snippets below are successive steps within a Go function, using the example-local `calculatorDefinition`, `calculatorExecutor`, and `scriptedModel` from [main.go](examples/calculator/main.go). They illustrate the actual public API; the linked example includes the imports and adapter implementations.
+
+**1. Register a tool and create a Kernel**
+
+The tool definition contains its JSON Schema; the executor performs the operation. Inject the model, registry, and in-memory Store.
+
+```go
+registry := tool.NewStaticRegistry()
+if err := registry.Register(calculatorDefinition(), calculatorExecutor{}); err != nil {
+	log.Fatal(err)
+}
+
+kernel, err := axiom.NewKernel(&scriptedModel{}, registry, memory.New())
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+**2. Define an Agent and start a Run**
+
+Select a model, allowed tools, and execution limits. The Session identifies the conversation; the returned handle identifies this Run.
+
+```go
+agent := domain.AgentDefinition{
+	ID:           "calculator-agent",
+	Instructions: "Use the calculator for arithmetic.",
+	ModelRef:     "scripted",
+	AllowedTools: []string{"calculator"},
+	DefaultLimits: domain.RunLimits{
+		MaxSteps: 10,
+		Timeout:  30 * time.Second,
+	},
+}
+
+handle, err := kernel.Start(context.Background(), domain.RunRequest{
+	SessionID: "s1",
+	Agent:     agent,
+	Input:     "What is 12 + 30?",
+})
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+**3. Consume streamed text (optional)**
+
+Text deltas are provisional. Read events until EOF or a read error, then detach the consumer. Closing the stream, cancellation of a read, or overflow does not cancel the Run.
+
+```go
+events := handle.Events()
+for {
+	ev, err := events.Next(context.Background())
+	if err == io.EOF {
+		break
+	}
+	if err != nil {
+		log.Printf("read event: %v", err)
+		break
+	}
+	if ev.Type == event.EventMessageDelta {
+		fmt.Print(ev.Delta)
+	}
+}
+_ = events.Close()
+fmt.Println()
+```
+
+**4. Get the final result**
+
+Wait independently of event consumption. A nil error means the wait succeeded, not that the Run succeeded; check the terminal status and final message.
+
+```go
+waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
+defer cancelWait()
+
+result, err := handle.Wait(waitCtx)
+if err != nil {
+	log.Fatal(err)
+}
+if result.Status != domain.RunStatusCompleted || result.Final == nil {
+	log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
+}
+
+fmt.Println(result.Final.Text) // 12 + 30 = 42.
+```
+
+### Core API
+
+| API | Purpose |
+| --- | --- |
+| `axiom.NewKernel(model, registry, store)` | Compose injected dependencies. |
+| `kernel.Start(ctx, request)` | Admit a Run; `ctx` governs its lifetime. A deadline fails the Run with `limit_exceeded`. |
+| `handle.Events().Next(ctx)` | Read a live event. Cancelling the read affects only that read. |
+| `handle.Wait(ctx)` | Obtain the authoritative terminal result; cancelling the wait does not cancel the Run. |
+| `handle.Cancel()` | Request cooperative cancellation; true means first accepted request, not guaranteed cancellation. |
+| `handle.Ref()` | Return the Run identity (SessionID and RunID). |
+| `kernel.GetRun(ctx, ref)` | Inspect the last successfully committed Store snapshot. |
+
+See the [execution specification](docs/spec.md) for lifecycle, context, event and failure contracts. The API is pre-v1 and unreleased; no published tag or real model provider adapter is included yet.
+
 ## Design principles
 
 - **Minimal but complete:** a small kernel capable of completing a bounded model/tool execution loop.
@@ -30,103 +164,6 @@ Inspired by the separation of mechanism and policy in operating-system kernels, 
 ![Axiom kernel architecture](docs/assets/diagrams/architecture.svg)
 
 Arrows indicate runtime interaction, not package import direction. Adapters implement contracts owned by the kernel; the application composes them.
-
-## Quick Start
-
-Requires Go 1.26 or later. Module: `github.com/rynvaro/axiom`. Cloning the repository and installing the Go toolchain/module dependencies for the first time may require network access. Once available locally, the scripted example itself makes no network requests and requires no API key.
-
-```sh
-git clone https://github.com/rynvaro/axiom.git
-cd axiom
-go run ./examples/calculator
-```
-
-With the dependencies available locally, `GOPROXY=off go run ./examples/calculator` checks offline execution from the repository root.
-
-Representative output (the Run ID varies; token figures are scripted example data, not measured provider usage):
-
-```
-run 7cfd34e26d513fe2871505244274cd29 started in session s1
-[1] run.started
-[2] model.started
-[3] model.completed (scripted usage: 10 in, 5 out)
-[4] message.completed "" (1 tool call)
-[5] tool.started call-1
-[6] tool.completed call-1
-[7] model.started
-[8] message.delta "12 + 30 = "
-[9] message.delta "42."
-[10] model.completed (scripted usage: 10 in, 5 out)
-[11] message.completed "12 + 30 = 42."
-[12] run.completed
-final: 12 + 30 = 42.
-scripted usage: 2 model invocations, 20 input tokens, 10 output tokens, 30 total tokens
-```
-
-The complete runnable source is [examples/calculator/main.go](examples/calculator/main.go). Its shape, condensed:
-
-```go
-ctx := context.Background()
-registry := tool.NewStaticRegistry()
-if err := registry.Register(calculatorDefinition(), calculatorExecutor{}); err != nil {
-	log.Fatalf("register calculator: %v", err)
-}
-kernel, err := axiom.NewKernel(&scriptedModel{}, registry, memory.New())
-if err != nil {
-	log.Fatalf("new kernel: %v", err)
-}
-
-handle, err := kernel.Start(ctx, domain.RunRequest{
-	SessionID: "s1",
-	Agent: domain.AgentDefinition{
-		ID:           "calculator-agent",
-		Instructions: "You are a calculator assistant. Use the calculator tool for arithmetic.",
-		ModelRef:     "scripted",
-		AllowedTools: []string{"calculator"},
-		DefaultLimits: domain.RunLimits{
-			MaxSteps: 10,
-			Timeout:  30 * time.Second,
-		},
-	},
-	Input: "What is 12 + 30?",
-})
-if err != nil {
-	log.Fatalf("start run: %v", err)
-}
-
-for {
-	ev, err := handle.Events().Next(context.Background())
-	if err == io.EOF {
-		break
-	}
-	if err != nil {
-		log.Printf("read event: %v", err)
-		_ = handle.Events().Close()
-		break
-	}
-	fmt.Printf("[%d] %s\n", ev.Sequence, ev.Type)
-	if ev.Type == event.EventRunCompleted || ev.Type == event.EventRunFailed || ev.Type == event.EventRunCancelled {
-		break
-	}
-}
-
-waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
-defer cancelWait()
-result, err := handle.Wait(waitCtx)
-if err != nil {
-	log.Fatalf("wait for run: %v", err)
-}
-if result.Status != domain.RunStatusCompleted || result.Final == nil {
-	log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
-}
-fmt.Println(result.Final.Text) // 12 + 30 = 42.
-```
-
-`calculatorDefinition`, `calculatorExecutor` and `scriptedModel` are helpers local to the example, defined in [examples/calculator/main.go](examples/calculator/main.go); the kernel itself only sees the `tool.Registry`, `model.Model` and `store.Store` ports. The host composes the kernel from those ports — the kernel never imports an adapter.
-
-Contexts differ by role. The context passed to `Start` is the Run lifetime: cancelling it cancels the Run, and a parent deadline or the Run `Timeout` fails it with `limit_exceeded`. The context passed to `Events().Next` is local to that read: cancelling it stops only the read, never the Run. The context passed to `Wait` cancels only that wait; the Run continues and a later `Wait` still returns the result. `GetRun` reads the last successfully committed Store snapshot, and `Cancel` returns true only for the first accepted request, not a guarantee of a Cancelled outcome. Early event-consumer exit, close or overflow does not cancel the Run; `Wait` remains authoritative. A nil error from `Wait` means the wait succeeded, so check the Run status and Final separately.
-
-The API is pre-v1 and unreleased: signatures may change before a release. No real model or provider integration is included, and there is no published tag to install yet.
 
 ## Initial scope (v0.0.1, implemented)
 
