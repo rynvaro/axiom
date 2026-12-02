@@ -19,7 +19,7 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 
 - [x] Domain types and in-memory store with session isolation.
 - [ ] State machine, lifecycle and finite execution limits.
-- [ ] Normalized model stream and deterministic fake model.
+- [x] Normalized model stream and deterministic fake model.
 - [ ] Tool registry, validation, serial execution and result correlation.
 - [ ] Basic ordered context construction and interrupted-turn handling.
 - [ ] Ordered events, consumer backpressure policy and final result.
