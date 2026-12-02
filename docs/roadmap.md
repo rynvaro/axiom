@@ -25,8 +25,8 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Basic ordered context construction and interrupted-turn handling (issue #9).
 - [x] Ordered events and consumer backpressure policy.
 - [x] Final result (issue #9).
-- [ ] Public API, cancellation and end-to-end offline tests.
-- [ ] Minimal example; optional real model adapter outside the kernel dependency graph.
+- [x] Public API, cancellation and end-to-end offline tests (issue #10).
+- [x] Minimal example; optional real model adapter outside the kernel dependency graph (issue #10).
 
 **Exit gate:** an offline model → tool → model run completes, emits events, records state, and handles errors, cancellation and budgets according to the specification.
 
