@@ -23,7 +23,8 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Tool registry and validation.
 - [ ] Serial tool execution and result correlation (issue #9).
 - [ ] Basic ordered context construction and interrupted-turn handling.
-- [ ] Ordered events, consumer backpressure policy and final result.
+- [x] Ordered events and consumer backpressure policy.
+- [ ] Final result (issue #9).
 - [ ] Public API, cancellation and end-to-end offline tests.
 - [ ] Minimal example; optional real model adapter outside the kernel dependency graph.
 
