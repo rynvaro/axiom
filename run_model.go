@@ -1,0 +1,284 @@
+package axiom
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/rynvaro/axiom/domain"
+	"github.com/rynvaro/axiom/event"
+	"github.com/rynvaro/axiom/model"
+)
+
+// modelResponse is one assembled model response: the complete text,
+// the tool calls in first-announcement order, the reported usage
+// (nil when the provider reported none), and the finish reason.
+// Fragments are never executed; only a complete, validated response
+// reaches this struct.
+type modelResponse struct {
+	stepID string
+	msgID  string
+	text   string
+	calls  []domain.ToolCall
+	usage  *domain.Usage
+	finish model.FinishReason
+}
+
+// modelRound runs one model round: it checks budget and context,
+// persists the model step start, invokes the model, and assembles
+// the response. On success it returns the response. On any terminal
+// condition it returns a runFailure the loop must end the Run with:
+// a model or protocol failure, the context outcome, a step-budget
+// exhaustion, or a storage failure.
+func (r *runState) modelRound() (*modelResponse, *runFailure) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, ctxRunFailure(r)
+	}
+	if len(r.working.Steps) >= r.config.Limits.MaxSteps {
+		return nil, &runFailure{status: domain.RunStatusFailed, failure: limitExceededError(r.ref)}
+	}
+	stepID, ordinal := r.nextStepID()
+	msgID := r.nextMessageID()
+	// Persist the step start before invoking anything external. A
+	// failed step-start commit must not allow external work.
+	next := r.working.Clone()
+	next.Steps = append(next.Steps, domain.Step{
+		ID:        stepID,
+		Ordinal:   ordinal,
+		Kind:      domain.StepKindModel,
+		Status:    domain.StepStatusRunning,
+		Attempt:   1,
+		StartedAt: time.Now().UTC(),
+	})
+	next.Phase = domain.RunPhaseCallingModel
+	if _, err := r.commit(r.ctx, next); err != nil {
+		return nil, r.afterCommitError()
+	}
+	// Recheck context before initiating external work: the commit may
+	// have succeeded while cancellation landed.
+	if err := r.ctx.Err(); err != nil {
+		return nil, ctxRunFailure(r)
+	}
+	r.emitModelStarted(stepID)
+	req := r.buildRequest()
+	invCtx, cancel := r.invocationCtx()
+	defer cancel()
+	stream, err := r.model.Stream(invCtx, req)
+	if err != nil {
+		// The invocation was attempted: count it, with no usable usage.
+		_ = r.usage.Add(nil)
+		if r.ctx.Err() != nil {
+			return nil, ctxRunFailure(r)
+		}
+		if errors.Is(invCtx.Err(), context.DeadlineExceeded) {
+			return nil, modelFailure(r.ref, "model invocation timed out")
+		}
+		return nil, modelFailure(r.ref, "model invocation failed")
+	}
+	return r.consumeModel(stream, invCtx, stepID, msgID)
+}
+
+// buildRequest assembles one model request from the frozen Run
+// config, the published Session history, and the staged transcript.
+// Messages are ordered: the synthesized system message first, then
+// the published history, then the staged transcript. The system
+// message is synthesized from the frozen config for this request
+// only and is never stored. Failure notices pass through in
+// publication order, as kernel-origin data, never as messages.
+//
+// The request values are independently owned: messages and notices
+// come from clones of the working and Session snapshots, and tools
+// come from fresh PreparedValidator.Definition copies, so the
+// adapter receives no alias to frozen or stored state.
+func (r *runState) buildRequest() model.Request {
+	working := r.working.Clone()
+	session := r.session.Clone()
+	messages := make([]domain.Message, 0, len(session.History)+len(working.Transcript)+1)
+	messages = append(messages, domain.Message{
+		ID:    "msg-system",
+		RunID: r.ref.RunID,
+		Role:  domain.MessageRoleSystem,
+		Text:  r.config.Instructions,
+	})
+	messages = append(messages, session.History...)
+	messages = append(messages, working.Transcript...)
+	tools := make([]domain.ToolDefinition, 0, len(r.tools))
+	for _, binding := range r.tools {
+		tools = append(tools, binding.validator.Definition())
+	}
+	return model.Request{
+		Ref:            r.ref,
+		ModelRef:       r.config.ModelRef,
+		Messages:       messages,
+		Tools:          tools,
+		FailureNotices: session.FailureNotices,
+	}
+}
+
+// consumeModel consumes one model stream until its completed event,
+// assembling text and tool-argument fragments by CallID. It stops
+// consuming at completed and closes the stream; it never reads to
+// EOF to detect a second completed or later deltas, and it never
+// executes fragments. Usage is added exactly once per attempt: the
+// completed event's Usage, or nil when the attempt produced no
+// usable usage.
+//
+// On a malformed stream, an unsuccessful completion, or a transport
+// error it returns a runFailure. A Run context end takes precedence
+// over apparent success or model failure: when the Run context ended,
+// the outcome is the context outcome, not the model error.
+func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, stepID, msgID string) (*modelResponse, *runFailure) {
+	defer stream.Close()
+	resp := &modelResponse{stepID: stepID, msgID: msgID}
+	var text strings.Builder
+	announced := make(map[string]int)
+	for {
+		ev, err := stream.Next(invCtx)
+		if err != nil {
+			_ = r.usage.Add(nil)
+			if r.ctx.Err() != nil {
+				return nil, ctxRunFailure(r)
+			}
+			if errors.Is(err, io.EOF) {
+				return nil, protocolFailure(r.ref, "model stream ended before completed")
+			}
+			if invCtx.Err() != nil {
+				// The invocation context ended while the Run is
+				// alive: an invocation-only timeout is a fatal
+				// model error.
+				return nil, modelFailure(r.ref, "model invocation timed out")
+			}
+			return nil, modelFailure(r.ref, "model invocation failed")
+		}
+		switch ev.Kind {
+		case model.ModelEventTextDelta:
+			text.WriteString(ev.TextDelta)
+			r.emitMessageDelta(msgID, ev.TextDelta)
+		case model.ModelEventToolCallStart:
+			if ev.CallID == "" || ev.ToolName == "" {
+				_ = r.usage.Add(nil)
+				return nil, protocolFailure(r.ref, "model announced a tool call without an ID or name")
+			}
+			if _, duplicate := announced[ev.CallID]; duplicate {
+				_ = r.usage.Add(nil)
+				return nil, protocolFailure(r.ref, "model announced a duplicate tool call ID")
+			}
+			announced[ev.CallID] = len(resp.calls)
+			resp.calls = append(resp.calls, domain.ToolCall{ID: ev.CallID, Name: ev.ToolName})
+		case model.ModelEventToolArgumentsDelta:
+			idx, ok := announced[ev.CallID]
+			if !ok {
+				_ = r.usage.Add(nil)
+				return nil, protocolFailure(r.ref, "model sent arguments for an unannounced tool call")
+			}
+			resp.calls[idx].Arguments += ev.ArgumentsDelta
+		case model.ModelEventCompleted:
+			resp.finish = ev.FinishReason
+			resp.usage = ev.Usage
+			if err := r.usage.Add(ev.Usage); err != nil {
+				var runErr *domain.RunError
+				if errors.As(err, &runErr) {
+					return nil, &runFailure{status: domain.RunStatusFailed, failure: runErr}
+				}
+				return nil, protocolFailure(r.ref, "model reported invalid usage")
+			}
+			if !ev.FinishReason.Valid() {
+				return nil, protocolFailure(r.ref, "model returned an unknown finish reason")
+			}
+			switch ev.FinishReason {
+			case model.FinishReasonLength, model.FinishReasonContentFilter:
+				// Unsuccessful completion: valid reported Usage was
+				// counted once above; no partial message is
+				// committed, no tools execute, and no
+				// model.completed or message.completed is emitted.
+				return nil, modelFailure(r.ref, "model invocation ended without a complete response")
+			case model.FinishReasonStop:
+				if len(resp.calls) != 0 || text.Len() == 0 {
+					return nil, protocolFailure(r.ref, "model stop response must have text and no tool calls")
+				}
+			case model.FinishReasonToolCalls:
+				if len(resp.calls) == 0 {
+					return nil, protocolFailure(r.ref, "model tool_calls response must have at least one call")
+				}
+			}
+			resp.text = text.String()
+			if err := r.assistantMessage(resp).Validate(); err != nil {
+				return nil, protocolFailure(r.ref, "model response is not a valid assistant message")
+			}
+			return resp, nil
+		default:
+			_ = r.usage.Add(nil)
+			return nil, protocolFailure(r.ref, "model sent an unknown event kind")
+		}
+	}
+}
+
+// assistantMessage builds the assistant message for a validated
+// model response: the preassigned message ID, the producing model
+// step, the assembled text, and the calls in first-announcement
+// order.
+func (r *runState) assistantMessage(resp *modelResponse) domain.Message {
+	return domain.Message{
+		ID:          resp.msgID,
+		RunID:       r.ref.RunID,
+		Role:        domain.MessageRoleAssistant,
+		Text:        resp.text,
+		ModelStepID: resp.stepID,
+		ToolCalls:   resp.calls,
+	}
+}
+
+// commitAssistant commits one assembled model response. For a final
+// stop response it performs the single atomic assistant message +
+// model step + usage + Completed commit: there is no second terminal
+// write. It then emits model.completed, message.completed and
+// run.completed in that order and resolves the Run. For a tool_calls
+// response it commits the assistant message and emits
+// model.completed and message.completed; the loop continues with the
+// tool batch.
+//
+// It returns (true, nil) when the Run resolved terminal, (false,
+// nil) to continue with the tool batch, or (false, failure) when the
+// Run must end with failure.
+func (r *runState) commitAssistant(resp *modelResponse) (bool, *runFailure) {
+	if resp.finish == model.FinishReasonStop {
+		// The Run context must still be alive: a final answer
+		// committed after cancellation would be a completion that
+		// lost the race.
+		if err := r.ctx.Err(); err != nil {
+			return false, ctxRunFailure(r)
+		}
+		next := r.working.Clone()
+		next.Transcript = append(next.Transcript, r.assistantMessage(resp))
+		completeStep(&next, resp.stepID, nil)
+		next.Status = domain.RunStatusCompleted
+		next.Phase = ""
+		next.EndedAt = time.Now().UTC()
+		next.FinalMessageID = resp.msgID
+		committed, err := r.commitFresh(next)
+		if err != nil {
+			return false, &runFailure{storage: true}
+		}
+		r.emitModelCompleted(resp.stepID, resp.usage)
+		r.emitMessageCompleted(committed, resp.msgID)
+		result := resultFromSnapshot(committed)
+		r.emit(event.EventRunCompleted, func(ev *event.Event) {
+			ev.Result = &result
+		})
+		r.resolve(committed)
+		return true, nil
+	}
+	next := r.working.Clone()
+	next.Transcript = append(next.Transcript, r.assistantMessage(resp))
+	completeStep(&next, resp.stepID, nil)
+	next.Phase = domain.RunPhaseCommitting
+	committed, err := r.commit(r.ctx, next)
+	if err != nil {
+		return false, r.afterCommitError()
+	}
+	r.emitModelCompleted(resp.stepID, resp.usage)
+	r.emitMessageCompleted(committed, resp.msgID)
+	return false, nil
+}
