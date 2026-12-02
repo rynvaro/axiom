@@ -9,6 +9,7 @@ package axiom_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,9 +19,22 @@ import (
 	"github.com/rynvaro/axiom/store/memory"
 )
 
+// consumerReadContext signals when Next reaches its empty-stream wait.
+type consumerReadContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *consumerReadContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 func TestClosingEventStreamDoesNotCancelRun(t *testing.T) {
 	mem := memory.New()
 	gate := newScriptGate()
+	defer gate.Release()
 	kernel := mustKernel(t,
 		newScriptedModel([]scriptStep{scriptGateStep(gate), scriptTextDelta("done"), scriptCompleted(model.FinishReasonStop, nil)}),
 		newScriptedRegistry(), mem)
@@ -47,6 +61,7 @@ func TestClosingEventStreamDoesNotCancelRun(t *testing.T) {
 func TestCancelledEventReadDoesNotCancelRun(t *testing.T) {
 	mem := memory.New()
 	gate := newScriptGate()
+	defer gate.Release()
 	kernel := mustKernel(t,
 		newScriptedModel([]scriptStep{scriptGateStep(gate), scriptTextDelta("done"), scriptCompleted(model.FinishReasonStop, nil)}),
 		newScriptedRegistry(), mem)
@@ -64,15 +79,22 @@ func TestCancelledEventReadDoesNotCancelRun(t *testing.T) {
 	// Park a read on the stream while the Run is still at the model
 	// gate, then cancel only that read.
 	readCtx, cancelRead := context.WithCancel(context.Background())
+	defer cancelRead()
+	waitingCtx := &consumerReadContext{Context: readCtx, waiting: make(chan struct{})}
 	readErr := make(chan error, 1)
 	go func() {
-		_, err := handle.Events().Next(readCtx)
+		_, err := handle.Events().Next(waitingCtx)
 		readErr <- err
 	}()
 	select {
 	case <-gate.Entered():
 	case <-time.After(testTimeout):
 		t.Fatal("Run did not reach the model gate")
+	}
+	select {
+	case <-waitingCtx.waiting:
+	case <-ctx.Done():
+		t.Fatal("event reader did not reach the wait boundary")
 	}
 	cancelRead()
 	select {
@@ -84,6 +106,10 @@ func TestCancelledEventReadDoesNotCancelRun(t *testing.T) {
 		t.Fatal("cancelled read did not return")
 	}
 	gate.Release()
+	ev, err := handle.Events().Next(ctx)
+	if err != nil || ev.Type != event.EventMessageDelta || ev.Delta != "done" {
+		t.Fatalf("next read after cancellation = %+v, %v; want message.delta done", ev, err)
+	}
 	if result := waitResult(t, handle); result.Status != domain.RunStatusCompleted || result.Final == nil || result.Final.Text != "done" {
 		t.Errorf("Run result = %+v, want completed with final text %q", result, "done")
 	}
@@ -92,6 +118,7 @@ func TestCancelledEventReadDoesNotCancelRun(t *testing.T) {
 func TestDeltaArrivesWhileRunIsInFlight(t *testing.T) {
 	mem := memory.New()
 	gate := newScriptGate()
+	defer gate.Release()
 	kernel := mustKernel(t,
 		newScriptedModel([]scriptStep{
 			scriptTextDelta("hel"),
@@ -109,8 +136,10 @@ func TestDeltaArrivesWhileRunIsInFlight(t *testing.T) {
 		err    error
 	}
 	done := make(chan waitOutcome, 1)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), testTimeout)
+	defer cancelWait()
 	go func() {
-		result, err := handle.Wait(context.Background())
+		result, err := handle.Wait(waitCtx)
 		done <- waitOutcome{result, err}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)

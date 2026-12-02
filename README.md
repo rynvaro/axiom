@@ -33,35 +33,40 @@ Arrows indicate runtime interaction, not package import direction. Adapters impl
 
 ## Quick Start
 
-Requires Go 1.26 or later. No API key and no network access are needed: the example's model is scripted and runs offline. From a checkout:
+Requires Go 1.26 or later. Module: `github.com/rynvaro/axiom`. Cloning the repository and installing the Go toolchain/module dependencies for the first time may require network access. Once available locally, the scripted example itself makes no network requests and requires no API key.
 
 ```sh
+git clone https://github.com/rynvaro/axiom.git
+cd axiom
 go run ./examples/calculator
 ```
 
-Representative output (the run ID varies per run):
+With the dependencies available locally, `GOPROXY=off go run ./examples/calculator` checks offline execution from the repository root.
+
+Representative output (the Run ID varies; token figures are scripted example data, not measured provider usage):
 
 ```
 run 7cfd34e26d513fe2871505244274cd29 started in session s1
 [1] run.started
 [2] model.started
-[3] model.completed (usage: 10 in, 5 out)
+[3] model.completed (scripted usage: 10 in, 5 out)
 [4] message.completed "" (1 tool call)
 [5] tool.started call-1
 [6] tool.completed call-1
 [7] model.started
 [8] message.delta "12 + 30 = "
 [9] message.delta "42."
-[10] model.completed (usage: 10 in, 5 out)
+[10] model.completed (scripted usage: 10 in, 5 out)
 [11] message.completed "12 + 30 = 42."
 [12] run.completed
 final: 12 + 30 = 42.
-usage: 2 model invocations, 20 input tokens, 10 output tokens, 30 total tokens
+scripted usage: 2 model invocations, 20 input tokens, 10 output tokens, 30 total tokens
 ```
 
 The complete runnable source is [examples/calculator/main.go](examples/calculator/main.go). Its shape, condensed:
 
 ```go
+ctx := context.Background()
 registry := tool.NewStaticRegistry()
 if err := registry.Register(calculatorDefinition(), calculatorExecutor{}); err != nil {
 	log.Fatalf("register calculator: %v", err)
@@ -90,12 +95,14 @@ if err != nil {
 }
 
 for {
-	ev, err := handle.Events().Next(ctx)
+	ev, err := handle.Events().Next(context.Background())
 	if err == io.EOF {
 		break
 	}
 	if err != nil {
-		log.Fatalf("read event: %v", err)
+		log.Printf("read event: %v", err)
+		_ = handle.Events().Close()
+		break
 	}
 	fmt.Printf("[%d] %s\n", ev.Sequence, ev.Type)
 	if ev.Type == event.EventRunCompleted || ev.Type == event.EventRunFailed || ev.Type == event.EventRunCancelled {
@@ -103,16 +110,21 @@ for {
 	}
 }
 
-result, err := handle.Wait(ctx)
+waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
+defer cancelWait()
+result, err := handle.Wait(waitCtx)
 if err != nil {
 	log.Fatalf("wait for run: %v", err)
+}
+if result.Status != domain.RunStatusCompleted || result.Final == nil {
+	log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
 }
 fmt.Println(result.Final.Text) // 12 + 30 = 42.
 ```
 
 `calculatorDefinition`, `calculatorExecutor` and `scriptedModel` are helpers local to the example, defined in [examples/calculator/main.go](examples/calculator/main.go); the kernel itself only sees the `tool.Registry`, `model.Model` and `store.Store` ports. The host composes the kernel from those ports — the kernel never imports an adapter.
 
-Contexts differ by role. The context passed to `Start` is the Run lifetime: cancelling it cancels the Run, and a parent deadline or the Run `Timeout` fails it with `limit_exceeded`. The context passed to `Events().Next` is local to that read: cancelling it stops only the read, never the Run. The context passed to `Wait` cancels only that wait; the Run continues and a later `Wait` still returns the result. `GetRun` reads the last persisted snapshot, and `Cancel` returns true only for the first accepted request.
+Contexts differ by role. The context passed to `Start` is the Run lifetime: cancelling it cancels the Run, and a parent deadline or the Run `Timeout` fails it with `limit_exceeded`. The context passed to `Events().Next` is local to that read: cancelling it stops only the read, never the Run. The context passed to `Wait` cancels only that wait; the Run continues and a later `Wait` still returns the result. `GetRun` reads the last successfully committed Store snapshot, and `Cancel` returns true only for the first accepted request, not a guarantee of a Cancelled outcome. Early event-consumer exit, close or overflow does not cancel the Run; `Wait` remains authoritative. A nil error from `Wait` means the wait succeeded, so check the Run status and Final separately.
 
 The API is pre-v1 and unreleased: signatures may change before a release. No real model or provider integration is included, and there is no published tag to install yet.
 

@@ -29,35 +29,40 @@ Axiom 是独立发布、可嵌入的 Agent 执行内核。它负责一次 Agent 
 
 ## 快速开始
 
-需要 Go 1.26 或更高版本。不需要 API key，也不需要联网：示例的模型是脚本写死的，完全离线运行。在仓库根目录执行：
+需要 Go 1.26 或更高版本，模块路径为 `github.com/rynvaro/axiom`。首次克隆仓库、安装 Go 工具链和下载模块依赖可能需要联网；依赖就绪后，示例本身无需网络请求或 API Key，使用的是脚本模型。
 
 ```sh
+git clone https://github.com/rynvaro/axiom.git
+cd axiom
 go run ./examples/calculator
 ```
 
-代表性输出（每次运行的 run ID 不同）：
+依赖就绪后，在仓库根目录可用 `GOPROXY=off go run ./examples/calculator` 检查离线运行。
+
+代表性输出（每次运行的 Run ID 不同；Token 数量是脚本提供的模拟数据，而非真实模型计量）：
 
 ```
 run 7cfd34e26d513fe2871505244274cd29 started in session s1
 [1] run.started
 [2] model.started
-[3] model.completed (usage: 10 in, 5 out)
+[3] model.completed (scripted usage: 10 in, 5 out)
 [4] message.completed "" (1 tool call)
 [5] tool.started call-1
 [6] tool.completed call-1
 [7] model.started
 [8] message.delta "12 + 30 = "
 [9] message.delta "42."
-[10] model.completed (usage: 10 in, 5 out)
+[10] model.completed (scripted usage: 10 in, 5 out)
 [11] message.completed "12 + 30 = 42."
 [12] run.completed
 final: 12 + 30 = 42.
-usage: 2 model invocations, 20 input tokens, 10 output tokens, 30 total tokens
+scripted usage: 2 model invocations, 20 input tokens, 10 output tokens, 30 total tokens
 ```
 
 完整可运行源码见 [examples/calculator/main.go](examples/calculator/main.go)。核心写法（略有删节）：
 
 ```go
+ctx := context.Background()
 registry := tool.NewStaticRegistry()
 if err := registry.Register(calculatorDefinition(), calculatorExecutor{}); err != nil {
 	log.Fatalf("register calculator: %v", err)
@@ -86,12 +91,14 @@ if err != nil {
 }
 
 for {
-	ev, err := handle.Events().Next(ctx)
+	ev, err := handle.Events().Next(context.Background())
 	if err == io.EOF {
 		break
 	}
 	if err != nil {
-		log.Fatalf("read event: %v", err)
+		log.Printf("read event: %v", err)
+		_ = handle.Events().Close()
+		break
 	}
 	fmt.Printf("[%d] %s\n", ev.Sequence, ev.Type)
 	if ev.Type == event.EventRunCompleted || ev.Type == event.EventRunFailed || ev.Type == event.EventRunCancelled {
@@ -99,16 +106,21 @@ for {
 	}
 }
 
-result, err := handle.Wait(ctx)
+waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
+defer cancelWait()
+result, err := handle.Wait(waitCtx)
 if err != nil {
 	log.Fatalf("wait for run: %v", err)
+}
+if result.Status != domain.RunStatusCompleted || result.Final == nil {
+	log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
 }
 fmt.Println(result.Final.Text) // 12 + 30 = 42.
 ```
 
 `calculatorDefinition`、`calculatorExecutor` 与 `scriptedModel` 是示例本地的辅助定义，见 [examples/calculator/main.go](examples/calculator/main.go)；内核本身只认 `tool.Registry`、`model.Model` 与 `store.Store` 这几个接口。宿主从这些接口组装内核，内核从不导入适配器。
 
-各处 context 的作用不同。传给 `Start` 的 context 是 Run 的生命周期：取消它会取消 Run；父级 deadline 或 Run 的 `Timeout` 到时会以 `limit_exceeded` 失败。传给 `Events().Next` 的 context 只管本次读取：取消它只会停掉这次读，不影响 Run。传给 `Wait` 的 context 只取消这次等待；Run 继续跑，之后再调 `Wait` 仍能拿到结果。`GetRun` 读的是最近一次落盘的快照；`Cancel` 只有第一次被接受的请求返回 true。
+各处 context 的作用不同。传给 `Start` 的 context 是 Run 的生命周期：取消它会取消 Run；父级 deadline 或 Run 的 `Timeout` 到时会以 `limit_exceeded` 失败。传给 `Events().Next` 的 context 只管本次读取：取消它只会停掉这次读，不影响 Run。传给 `Wait` 的 context 只取消这次等待；Run 继续跑，之后再调 `Wait` 仍能拿到结果。`GetRun` 读取最近一次成功提交到 Store 的快照；`Cancel` 只有第一次被接受的请求返回 true，但不保证 Run 最终为 Cancelled。事件消费提前停止、关闭或溢出不会取消 Run；`Wait` 仍是最终结果的权威来源。`Wait` 返回 nil error 仅表示等待成功，还需检查 Run 状态和 Final。
 
 API 为 pre-v1、未发布：正式发布前签名可能变化。不含任何真实模型或供应商集成，也暂无可安装的发布 tag。
 

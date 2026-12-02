@@ -55,7 +55,8 @@ func (calculatorExecutor) Execute(ctx context.Context, call domain.ToolCall) (st
 // scriptedModel is a small offline model adapter. The first
 // invocation asks the calculator to add 12 and 30; the second
 // invocation reads the tool call and its correlated result out of
-// the request and answers in two text deltas.
+// the request and answers in two text deltas. This script is for a
+// single Run with a single calculator call.
 type scriptedModel struct {
 	mu          sync.Mutex
 	invocations int
@@ -76,7 +77,7 @@ func (m *scriptedModel) Stream(ctx context.Context, req model.Request) (model.St
 			{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls, Usage: &domain.Usage{InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15)}},
 		}), nil
 	case 2:
-		a, b, result, err := readCalculatorResult(req.Messages)
+		a, b, result, err := readCalculatorResult(req)
 		if err != nil {
 			return nil, err
 		}
@@ -92,33 +93,49 @@ func (m *scriptedModel) Stream(ctx context.Context, req model.Request) (model.St
 
 func int64Ptr(v int64) *int64 { return &v }
 
-// readCalculatorResult finds the calculator call and its correlated
-// result in the model request: the assistant message carrying the
-// tool call, and the tool message carrying the executor's text.
-func readCalculatorResult(messages []domain.Message) (a, b float64, result string, err error) {
-	var argsJSON string
-	for _, msg := range messages {
+// readCalculatorResult reads the one calculator call in this Run and
+// its successful result, correlated by model step ID and call ID.
+func readCalculatorResult(req model.Request) (a, b float64, result string, err error) {
+	var call *domain.ToolCall
+	var modelStepID string
+	var matched bool
+	for _, msg := range req.Messages {
+		if msg.RunID != req.Ref.RunID {
+			continue
+		}
 		switch msg.Role {
 		case domain.MessageRoleAssistant:
-			for _, call := range msg.ToolCalls {
-				if call.Name == "calculator" {
-					argsJSON = call.Arguments
+			for i := range msg.ToolCalls {
+				if msg.ToolCalls[i].Name != "calculator" {
+					continue
 				}
+				if call != nil || msg.ModelStepID == "" || msg.ToolCalls[i].ID == "" {
+					return 0, 0, "", fmt.Errorf("scripted model: expected one identified calculator call")
+				}
+				call = &msg.ToolCalls[i]
+				modelStepID = msg.ModelStepID
 			}
 		case domain.MessageRoleTool:
-			if msg.ToolResult != nil {
-				result = msg.ToolResult.Text
+			tr := msg.ToolResult
+			if call == nil || tr == nil || matched ||
+				msg.ModelStepID != modelStepID || tr.ModelStepID != modelStepID || tr.CallID != call.ID {
+				return 0, 0, "", fmt.Errorf("scripted model: unexpected tool result")
 			}
+			if tr.Failure != nil {
+				return 0, 0, "", fmt.Errorf("scripted model: calculator failed")
+			}
+			result = tr.Text
+			matched = true
 		}
 	}
-	if argsJSON == "" || result == "" {
-		return 0, 0, "", fmt.Errorf("scripted model: no calculator call and result in the request")
+	if call == nil || !matched || result == "" {
+		return 0, 0, "", fmt.Errorf("scripted model: no successful calculator call and result in the request")
 	}
 	var args struct {
 		A float64 `json:"a"`
 		B float64 `json:"b"`
 	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
 		return 0, 0, "", err
 	}
 	return args.A, args.B, result, nil
@@ -139,6 +156,9 @@ func newScriptedStream(events []model.Event) *scriptedStream {
 func (s *scriptedStream) Next(ctx context.Context) (model.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return model.Event{}, err
+	}
 	if s.closed {
 		return model.Event{}, io.EOF
 	}
@@ -193,12 +213,14 @@ func main() {
 	// local to this consumer: cancelling it would stop only this
 	// read, never the Run.
 	for {
-		ev, err := handle.Events().Next(ctx)
+		ev, err := handle.Events().Next(context.Background())
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			log.Fatalf("read event: %v", err)
+			log.Printf("read event: %v", err)
+			_ = handle.Events().Close()
+			break
 		}
 		printEvent(ev)
 		if ev.Type == event.EventRunCompleted || ev.Type == event.EventRunFailed || ev.Type == event.EventRunCancelled {
@@ -208,12 +230,17 @@ func main() {
 
 	// Wait is authoritative for the outcome even if event
 	// consumption stopped early.
-	result, err := handle.Wait(ctx)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancelWait()
+	result, err := handle.Wait(waitCtx)
 	if err != nil {
 		log.Fatalf("wait for run: %v", err)
 	}
+	if result.Status != domain.RunStatusCompleted || result.Final == nil {
+		log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
+	}
 	fmt.Printf("final: %s\n", result.Final.Text)
-	fmt.Printf("usage: %d model invocations, %d input tokens, %d output tokens, %d total tokens\n",
+	fmt.Printf("scripted usage: %d model invocations, %d input tokens, %d output tokens, %d total tokens\n",
 		result.Usage.ModelInvocations,
 		result.Usage.Input.KnownSum,
 		result.Usage.Output.KnownSum,
@@ -232,7 +259,7 @@ func printEvent(ev event.Event) {
 		}
 	case event.EventModelCompleted:
 		if ev.Usage != nil {
-			fmt.Printf("[%d] model.completed (usage: %d in, %d out)\n", ev.Sequence, usageValue(ev.Usage.InputTokens), usageValue(ev.Usage.OutputTokens))
+			fmt.Printf("[%d] model.completed (scripted usage: %s in, %s out)\n", ev.Sequence, usageValue(ev.Usage.InputTokens), usageValue(ev.Usage.OutputTokens))
 		} else {
 			fmt.Printf("[%d] model.completed\n", ev.Sequence)
 		}
@@ -249,9 +276,9 @@ func printEvent(ev event.Event) {
 	}
 }
 
-func usageValue(v *int64) int64 {
+func usageValue(v *int64) string {
 	if v == nil {
-		return 0
+		return "unknown"
 	}
-	return *v
+	return fmt.Sprint(*v)
 }
