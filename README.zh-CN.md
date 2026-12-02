@@ -14,123 +14,114 @@ Axiom 是独立发布、可嵌入的 Agent 执行内核。它负责一次 Agent 
 
 ## 快速开始
 
-### 运行离线示例
-
-需要 **Go 1.26+**，模块路径为 `github.com/rynvaro/axiom`。首次下载 Go 工具链和模块依赖可能需要联网，示例本身无需联网或 API Key。
-
-```sh
-git clone https://github.com/rynvaro/axiom.git
-cd axiom
-go run ./examples/calculator
-```
-
-关键输出（省略其他事件）：
-
-```text
-...
-[5] tool.started call-1
-[6] tool.completed call-1
-...
-[8] message.delta "12 + 30 = "
-[9] message.delta "42."
-...
-[12] run.completed
-final: 12 + 30 = 42.
-```
-
-脚本模型请求调用计算器，Axiom 执行工具，模型随后流式返回答案。完整输出中的 Token 数量是脚本数据，并非真实模型计量。依赖就绪后，可用 `GOPROXY=off go run ./examples/calculator` 检查离线运行。
-
-[完整可运行示例 →](examples/calculator/main.go)
-
-### 集成 Axiom
+需要 **Go 1.26+**。模块路径：`github.com/rynvaro/axiom`。
 
 ![Axiom 公共 API 使用关系](docs/assets/diagrams/usage.svg)
 
-宿主提供 `model.Model`、`tool.Registry` 和 `store.Store`，Axiom 负责执行循环。以下代码是在 Go 函数中依次执行的步骤，使用 [main.go](examples/calculator/main.go) 中示例本地的 `calculatorDefinition`、`calculatorExecutor` 和 `scriptedModel`。代码展示真实的公共 API；完整示例包含 import 和适配器实现。
-
-**1. 注册工具并创建 Kernel**
-
-工具定义包含 JSON Schema，Executor 负责执行操作。注入模型、工具注册表和内存 Store。
+宿主提供 Model、Tool Registry 和 Store，Axiom 负责执行循环。下面展示完整的 `main()` 集成流程；脚本模型与计算器的三个辅助定义（`scriptedModel`、`calculatorDefinition`、`calculatorExecutor`）位于示例源码中，此处省略，不是 Axiom 内置 API。
 
 ```go
-registry := tool.NewStaticRegistry()
-if err := registry.Register(calculatorDefinition(), calculatorExecutor{}); err != nil {
-	log.Fatal(err)
-}
+package main
 
-kernel, err := axiom.NewKernel(&scriptedModel{}, registry, memory.New())
-if err != nil {
-	log.Fatal(err)
-}
-```
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"time"
 
-**2. 定义 Agent 并启动 Run**
+	"github.com/rynvaro/axiom"
+	"github.com/rynvaro/axiom/domain"
+	"github.com/rynvaro/axiom/event"
+	"github.com/rynvaro/axiom/store/memory"
+	"github.com/rynvaro/axiom/tool"
+)
 
-指定模型、允许使用的工具和执行限制。Session 标识会话，返回的 Handle 标识本次 Run。
+func main() {
+	// 1. Prepare dependencies.
+	modelAdapter := &scriptedModel{}
+	registry := tool.NewStaticRegistry()
+	stateStore := memory.New()
 
-```go
-agent := domain.AgentDefinition{
-	ID:           "calculator-agent",
-	Instructions: "Use the calculator for arithmetic.",
-	ModelRef:     "scripted",
-	AllowedTools: []string{"calculator"},
-	DefaultLimits: domain.RunLimits{
+	// 2. Register a tool.
+	definition := calculatorDefinition()
+	executor := calculatorExecutor{}
+
+	if err := registry.Register(definition, executor); err != nil {
+		log.Fatal(err)
+	}
+
+	// 3. Create the kernel.
+	kernel, err := axiom.NewKernel(modelAdapter, registry, stateStore)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// 4. Configure the agent and start a run.
+	limits := domain.RunLimits{
 		MaxSteps: 10,
 		Timeout:  30 * time.Second,
-	},
-}
-
-handle, err := kernel.Start(context.Background(), domain.RunRequest{
-	SessionID: "s1",
-	Agent:     agent,
-	Input:     "What is 12 + 30?",
-})
-if err != nil {
-	log.Fatal(err)
-}
-```
-
-**3. 消费流式文本（可选）**
-
-文本 Delta 是临时输出。读取事件直到 EOF 或读取错误，然后解除消费端连接。关闭事件流、取消读取或缓冲区溢出都不会取消 Run。
-
-```go
-events := handle.Events()
-for {
-	ev, err := events.Next(context.Background())
-	if err == io.EOF {
-		break
 	}
+
+	agent := domain.AgentDefinition{
+		ID:            "calculator-agent",
+		Instructions:  "Use the calculator for arithmetic.",
+		ModelRef:      "scripted",
+		AllowedTools:  []string{"calculator"},
+		DefaultLimits: limits,
+	}
+
+	request := domain.RunRequest{
+		SessionID: "s1",
+		Agent:     agent,
+		Input:     "What is 12 + 30?",
+	}
+
+	runCtx := context.Background()
+	handle, err := kernel.Start(runCtx, request)
 	if err != nil {
-		log.Printf("read event: %v", err)
-		break
+		log.Fatal(err)
 	}
-	if ev.Type == event.EventMessageDelta {
-		fmt.Print(ev.Delta)
+
+	// 5. Consume provisional text deltas (optional).
+	readCtx := context.Background()
+	events := handle.Events()
+
+	for {
+		ev, err := events.Next(readCtx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			log.Printf("read event: %v", err)
+			break
+		}
+		if ev.Type == event.EventMessageDelta {
+			fmt.Print(ev.Delta)
+		}
 	}
+	_ = events.Close()
+	fmt.Println()
+
+	// 6. Obtain the authoritative final result.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancelWait()
+
+	result, err := handle.Wait(waitCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if result.Status != domain.RunStatusCompleted || result.Final == nil {
+		log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
+	}
+
+	fmt.Println("Final:", result.Final.Text)
 }
-_ = events.Close()
-fmt.Println()
 ```
 
-**4. 获取最终结果**
+[完整离线示例与运行说明](examples/calculator/README.zh-CN.md) · [源码](examples/calculator/main.go)
 
-独立于事件消费等待结果。返回 nil error 只表示等待成功，并不代表 Run 执行成功；仍需检查终态和最终消息。
-
-```go
-waitCtx, cancelWait := context.WithTimeout(context.Background(), 45*time.Second)
-defer cancelWait()
-
-result, err := handle.Wait(waitCtx)
-if err != nil {
-	log.Fatal(err)
-}
-if result.Status != domain.RunStatusCompleted || result.Final == nil {
-	log.Fatalf("run ended as %s: %v", result.Status, result.Failure)
-}
-
-fmt.Println(result.Final.Text) // 12 + 30 = 42.
-```
+关闭事件流、取消读取或缓冲区溢出不会取消 Run。`Wait` 返回 nil error 只表示等待成功，仍需检查 Run 的终态和最终消息。
 
 ### 核心 API
 
