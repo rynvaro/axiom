@@ -65,6 +65,15 @@ func (r *runState) modelRound() (*modelResponse, *runFailure) {
 	req := r.buildRequest()
 	invCtx, cancel := r.invocationCtx()
 	defer cancel()
+	// Recheck context after request assembly, before Stream: the
+	// snapshot copies in buildRequest may have taken time, and a
+	// Stream call on an already-ended context is wasted work.
+	if err := r.ctx.Err(); err != nil {
+		return nil, ctxRunFailure(r)
+	}
+	if invCtx.Err() != nil {
+		return nil, modelFailure(r.ref, "model invocation timed out")
+	}
 	stream, err := r.model.Stream(invCtx, req)
 	if err != nil {
 		// The invocation was attempted: count it, with no usable usage.
@@ -76,6 +85,14 @@ func (r *runState) modelRound() (*modelResponse, *runFailure) {
 			return nil, modelFailure(r.ref, "model invocation timed out")
 		}
 		return nil, modelFailure(r.ref, "model invocation failed")
+	}
+	if isNilDependency(stream) {
+		// A successful Stream with no stream is a malformed
+		// protocol, not a successful invocation: there is nothing
+		// to consume, and a nil dereference must never follow.
+		// The invocation was attempted, so it counts.
+		_ = r.usage.Add(nil)
+		return nil, protocolFailure(r.ref, "model returned no stream")
 	}
 	return r.consumeModel(stream, invCtx, stepID, msgID)
 }
@@ -134,6 +151,10 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 	resp := &modelResponse{stepID: stepID, msgID: msgID}
 	var text strings.Builder
 	announced := make(map[string]int)
+	// One argument builder per announced call: fragments are
+	// appended as they arrive and materialized once, when the
+	// response completes.
+	argBuilders := make([]strings.Builder, 0)
 	for {
 		ev, err := stream.Next(invCtx)
 		if err != nil {
@@ -141,16 +162,37 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 			if r.ctx.Err() != nil {
 				return nil, ctxRunFailure(r)
 			}
-			if errors.Is(err, io.EOF) {
-				return nil, protocolFailure(r.ref, "model stream ended before completed")
-			}
 			if invCtx.Err() != nil {
 				// The invocation context ended while the Run is
 				// alive: an invocation-only timeout is a fatal
-				// model error.
+				// model error. It precedes the EOF check: a stream
+				// that ends because its context expired is a
+				// timeout, not a protocol violation.
 				return nil, modelFailure(r.ref, "model invocation timed out")
 			}
+			if errors.Is(err, io.EOF) {
+				return nil, protocolFailure(r.ref, "model stream ended before completed")
+			}
 			return nil, modelFailure(r.ref, "model invocation failed")
+		}
+		// A successful return is not proof the invocation is still
+		// live: a nonconforming adapter may keep returning events
+		// after its context ended. Stop on context end before
+		// consuming further work: no partial response is committed
+		// and no tools execute. A completed report that arrived
+		// with the context end still counts its attempt exactly
+		// once, with valid usage preserved, while the context
+		// outcome wins.
+		if r.ctx.Err() != nil || invCtx.Err() != nil {
+			if ev.Kind == model.ModelEventCompleted {
+				_ = r.usage.Add(ev.Usage)
+			} else {
+				_ = r.usage.Add(nil)
+			}
+			if r.ctx.Err() != nil {
+				return nil, ctxRunFailure(r)
+			}
+			return nil, modelFailure(r.ref, "model invocation timed out")
 		}
 		switch ev.Kind {
 		case model.ModelEventTextDelta:
@@ -167,20 +209,30 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 			}
 			announced[ev.CallID] = len(resp.calls)
 			resp.calls = append(resp.calls, domain.ToolCall{ID: ev.CallID, Name: ev.ToolName})
+			argBuilders = append(argBuilders, strings.Builder{})
 		case model.ModelEventToolArgumentsDelta:
 			idx, ok := announced[ev.CallID]
 			if !ok {
 				_ = r.usage.Add(nil)
 				return nil, protocolFailure(r.ref, "model sent arguments for an unannounced tool call")
 			}
-			resp.calls[idx].Arguments += ev.ArgumentsDelta
+			argBuilders[idx].WriteString(ev.ArgumentsDelta)
 		case model.ModelEventCompleted:
 			resp.finish = ev.FinishReason
 			resp.usage = ev.Usage
+			for i := range resp.calls {
+				resp.calls[i].Arguments = argBuilders[i].String()
+			}
 			if err := r.usage.Add(ev.Usage); err != nil {
 				var runErr *domain.RunError
 				if errors.As(err, &runErr) {
-					return nil, &runFailure{status: domain.RunStatusFailed, failure: runErr}
+					// The usage error is about this model step:
+					// attach the Run identity and the step, which
+					// the usage summary cannot know.
+					correlated := runErr.Clone()
+					correlated.Ref = r.ref
+					correlated.StepID = stepID
+					return nil, &runFailure{status: domain.RunStatusFailed, failure: correlated}
 				}
 				return nil, protocolFailure(r.ref, "model reported invalid usage")
 			}
@@ -193,7 +245,12 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 				// counted once above; no partial message is
 				// committed, no tools execute, and no
 				// model.completed or message.completed is emitted.
-				return nil, modelFailure(r.ref, "model invocation ended without a complete response")
+				// The reason names the termination, as Proposal
+				// 0001 requires, instead of one generic message.
+				if ev.FinishReason == model.FinishReasonLength {
+					return nil, modelFailure(r.ref, "model invocation ended: output length limit")
+				}
+				return nil, modelFailure(r.ref, "model invocation ended: content filter")
 			case model.FinishReasonStop:
 				if len(resp.calls) != 0 || text.Len() == 0 {
 					return nil, protocolFailure(r.ref, "model stop response must have text and no tool calls")
@@ -259,7 +316,10 @@ func (r *runState) commitAssistant(resp *modelResponse) (bool, *runFailure) {
 		next.FinalMessageID = resp.msgID
 		committed, err := r.commitFresh(next)
 		if err != nil {
-			return false, &runFailure{storage: true}
+			// The final terminal commit itself failed: route
+			// directly to the exceptional cleanup path. A second
+			// terminal write must never be attempted.
+			return false, &runFailure{terminal: true}
 		}
 		r.emitModelCompleted(resp.stepID, resp.usage)
 		r.emitMessageCompleted(committed, resp.msgID)

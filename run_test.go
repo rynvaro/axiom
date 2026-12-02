@@ -372,3 +372,28 @@ func TestStepStartIsVisibleViaGetRun(t *testing.T) {
 		t.Fatalf("Run status = %v, want completed", result.Status)
 	}
 }
+
+func TestLifetimeContextEndsAfterWait(t *testing.T) {
+	mem := memory.New()
+	fake := newScriptedModel(scriptStopResponse("done", nil))
+	kernel := mustKernel(t, fake, newScriptedRegistry(), mem)
+
+	// No separate invocation timeout: the model sees the Run
+	// lifetime context itself.
+	handle := mustStart(t, kernel, testRequest(testAgent(), "hi"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCompleted {
+		t.Fatalf("Run status = %v, want completed", result.Status)
+	}
+	// The lifetime context is released when the Run resolves: the
+	// timer and parent registration must not outlive the Run.
+	ctxs := fake.StreamContexts()
+	if len(ctxs) != 1 {
+		t.Fatalf("Stream contexts = %d, want 1", len(ctxs))
+	}
+	select {
+	case <-ctxs[0].Done():
+	default:
+		t.Errorf("lifetime context is not done after Wait (the Run timer leaks until Timeout)")
+	}
+}

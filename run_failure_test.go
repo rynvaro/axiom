@@ -461,3 +461,193 @@ func TestFailedRunUnderIsolateKeepsSessionUsable(t *testing.T) {
 		t.Errorf("session history = %+v, want the first and third Runs' transcripts", session.History)
 	}
 }
+
+func TestFirstTerminalCommitFailureIsExceptional(t *testing.T) {
+	// Only the first terminal commit fails. The Run must resolve
+	// Failed with storage_error through the exceptional path: no
+	// second terminal write is attempted, so under Retain nothing
+	// is published and the Session keeps no history or notices.
+	mem := memory.New()
+	failing := newFailingStore(mem)
+	failing.failFirstTerminalCommit()
+	fake := newScriptedModel(scriptStopResponse("done", usageOf(10, 5)))
+	kernel := mustKernel(t, fake, newScriptedRegistry(), failing)
+
+	agent := testAgent()
+	agent.FailureHistoryPolicy = domain.FailureHistoryRetain
+	handle := mustStart(t, kernel, testRequest(agent, "hi"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed {
+		t.Fatalf("Run status = %v, want failed", result.Status)
+	}
+	if result.Failure == nil || result.Failure.Code != domain.ErrorStorage {
+		t.Fatalf("Run failure = %+v, want storage_error", result.Failure)
+	}
+	if result.Final != nil {
+		t.Errorf("final message = %+v, want nil (the terminal commit never landed)", result.Final)
+	}
+	if failing.TerminalCommits() != 1 {
+		t.Errorf("terminal CommitRun calls = %d, want 1 (no second terminal write)", failing.TerminalCommits())
+	}
+	if failing.AbortRuns() != 1 {
+		t.Errorf("AbortRun calls = %d, want 1", failing.AbortRuns())
+	}
+	// Nothing was published: the Session has no history and no
+	// failure notice, even under Retain.
+	session, err := mem.LoadSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatalf("LoadSession should not fail: %v", err)
+	}
+	if len(session.History) != 0 || len(session.FailureNotices) != 0 {
+		t.Errorf("session history = %+v, notices = %+v, want both empty (a failed terminal commit publishes nothing)", session.History, session.FailureNotices)
+	}
+	// GetRun shows the last nonterminal snapshot: Running, with
+	// the model step still Running.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if snap.Status != domain.RunStatusRunning {
+		t.Errorf("GetRun status = %v, want running (the terminal commit never landed)", snap.Status)
+	}
+	if len(snap.Steps) != 1 || snap.Steps[0].Status != domain.StepStatusRunning {
+		t.Errorf("GetRun steps = %+v, want one Running model step", snap.Steps)
+	}
+}
+
+func TestTerminalCommitGateCancellationLoses(t *testing.T) {
+	// Cancellation during an already-started successful terminal
+	// commit loses: the commit was in flight before the cancel,
+	// and it lands, so the Run completes.
+	mem := memory.New()
+	failing := newFailingStore(mem)
+	gate := newScriptGate()
+	failing.setTerminalGate(gate)
+	fake := newScriptedModel(scriptStopResponse("done", nil))
+	kernel := mustKernel(t, fake, newScriptedRegistry(), failing)
+
+	handle := mustStart(t, kernel, testRequest(testAgent(), "hi"))
+	select {
+	case <-gate.Entered():
+	case <-time.After(testTimeout):
+		t.Fatal("terminal commit did not start")
+	}
+	// The terminal commit is in flight when Cancel is accepted.
+	if !handle.Cancel() {
+		t.Fatal("Cancel should be accepted while the Run is Running")
+	}
+	gate.Release()
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCompleted {
+		t.Fatalf("Run status = %v, want completed (the in-flight terminal commit wins over the cancel)", result.Status)
+	}
+	if result.Final == nil || result.Final.Text != "done" {
+		t.Fatalf("final message = %+v, want the committed answer", result.Final)
+	}
+	events, err := drainEvents(t, handle)
+	if err != nil {
+		t.Fatalf("drainEvents = %v", err)
+	}
+	types := eventTypes(events)
+	if types[len(types)-1] != event.EventRunCompleted {
+		t.Errorf("last event = %v, want run.completed (not run.cancelled)", types[len(types)-1])
+	}
+}
+
+func TestToolResultCommitFailure(t *testing.T) {
+	// The tool result's outcome commit fails, separately from a
+	// step-start failure: the executor already ran, but the result
+	// never persists. The Run fails with storage_error through a
+	// legal Failed terminal commit, and the second model round
+	// never runs.
+	mem := memory.New()
+	failing := newFailingStore(mem)
+	failing.failFirstToolResultCommit()
+	executor := newScriptedExecutor(func(call domain.ToolCall) (string, error) { return "4", nil })
+	registry := newScriptedRegistry()
+	registry.add("calculator", calculatorDef(), executor)
+	fake := newScriptedModel(
+		scriptToolCallsResponse(nil, domain.ToolCall{ID: "call-1", Name: "calculator", Arguments: `{"a":2,"b":2}`}),
+		scriptStopResponse("done", nil),
+	)
+	kernel := mustKernel(t, fake, registry, failing)
+
+	handle := mustStart(t, kernel, testRequest(testAgent("calculator"), "add"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed {
+		t.Fatalf("Run status = %v, want failed", result.Status)
+	}
+	if result.Failure == nil || result.Failure.Code != domain.ErrorStorage {
+		t.Fatalf("Run failure = %+v, want storage_error", result.Failure)
+	}
+	if executor.CallCount() != 1 {
+		t.Errorf("executor calls = %d, want 1 (the call ran; only its result commit failed)", executor.CallCount())
+	}
+	if fake.StreamCalls() != 1 {
+		t.Errorf("model Stream calls = %d, want 1 (no second round after the failed outcome commit)", fake.StreamCalls())
+	}
+	// GetRun shows the legal Failed terminal commit: the assistant
+	// tool_calls message is there, but no tool message was ever
+	// persisted.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if snap.Status != domain.RunStatusFailed {
+		t.Errorf("GetRun status = %v, want failed", snap.Status)
+	}
+	for _, msg := range snap.Transcript {
+		if msg.Role == domain.MessageRoleTool {
+			t.Errorf("transcript contains a tool message %v, want none (the result commit failed)", msg)
+		}
+	}
+	events, err := drainEvents(t, handle)
+	if err != nil {
+		t.Fatalf("drainEvents = %v", err)
+	}
+	for _, ev := range events {
+		if ev.Type == event.EventToolCompleted || ev.Type == event.EventToolFailed {
+			t.Errorf("unexpected event %v (the tool result was never committed)", ev.Type)
+		}
+	}
+}
+
+func TestTerminalCommitFailurePreservesUsage(t *testing.T) {
+	// The model attempt reported valid usage, but the terminal
+	// commit failed. The live result keeps the actual accounting;
+	// the stored snapshot keeps the last committed usage, which
+	// predates the attempt.
+	mem := memory.New()
+	failing := newFailingStore(mem)
+	failing.failTerminalCommits()
+	fake := newScriptedModel(scriptStopResponse("done", usageOf(10, 5)))
+	kernel := mustKernel(t, fake, newScriptedRegistry(), failing)
+
+	handle := mustStart(t, kernel, testRequest(testAgent(), "hi"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed {
+		t.Fatalf("Run status = %v, want failed", result.Status)
+	}
+	if result.Failure == nil || result.Failure.Code != domain.ErrorStorage {
+		t.Fatalf("Run failure = %+v, want storage_error", result.Failure)
+	}
+	if result.Final != nil {
+		t.Errorf("final message = %+v, want nil (the terminal commit never landed)", result.Final)
+	}
+	// The live result counts the attempt that actually happened.
+	if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 10 || result.Usage.Output.KnownSum != 5 || result.Usage.Total.KnownSum != 15 {
+		t.Errorf("usage = %+v, want 1 invocation with input 10, output 5, total 15", result.Usage)
+	}
+	// The stored snapshot is unchanged: the step-start commit
+	// recorded usage before the attempt.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if snap.Status != domain.RunStatusRunning {
+		t.Errorf("GetRun status = %v, want running", snap.Status)
+	}
+	if snap.Usage.ModelInvocations != 0 {
+		t.Errorf("stored usage = %+v, want 0 invocations (the attempt was never committed)", snap.Usage)
+	}
+}

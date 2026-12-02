@@ -2,6 +2,7 @@ package axiom_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -427,5 +428,173 @@ func TestToolStepVisibleWhileExecuting(t *testing.T) {
 	gate.Release()
 	if result := waitResult(t, handle); result.Status != domain.RunStatusCompleted {
 		t.Fatalf("Run status = %v, want completed", result.Status)
+	}
+}
+
+// timeoutTextExecutor waits for its invocation context to end, then
+// returns nonempty text with a nil error: a nonconforming executor
+// that reports success for a timed-out call.
+type timeoutTextExecutor struct{}
+
+func (timeoutTextExecutor) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
+	<-ctx.Done()
+	return "timed-out result", nil
+}
+
+func TestExecutorTextAfterInvocationTimeoutIsDiscarded(t *testing.T) {
+	mem := memory.New()
+	registry := newScriptedRegistry()
+	registry.add("calculator", calculatorDef(), timeoutTextExecutor{})
+	kernel := mustKernel(t,
+		newScriptedModel(
+			scriptToolCallsResponse(nil, domain.ToolCall{ID: "call-1", Name: "calculator", Arguments: `{"a":2,"b":2}`}),
+			scriptStopResponse("The tool timed out.", nil),
+		),
+		registry, mem)
+
+	// The invocation timeout fires while the executor waits for its
+	// context to end; it then returns text with a nil error. The
+	// text must be discarded: the result is a tool_error, not a
+	// success, and the Run continues to the next model round.
+	req := testRequest(testAgent("calculator"), "add")
+	req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 30 * time.Second, InvocationTimeout: 50 * time.Millisecond}
+	handle := mustStart(t, kernel, req)
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCompleted {
+		t.Fatalf("Run status = %v, want completed (a timed-out call is a recoverable tool result)", result.Status)
+	}
+	if result.Final == nil || result.Final.Text != "The tool timed out." {
+		t.Fatalf("final message = %+v, want the second round's answer", result.Final)
+	}
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	toolMsg := snap.Transcript[2]
+	if toolMsg.ToolResult == nil {
+		t.Fatalf("tool message = %+v, want a result", toolMsg)
+	}
+	if toolMsg.ToolResult.Text != "" {
+		t.Errorf("tool result text = %q, want empty (the timed-out text is discarded)", toolMsg.ToolResult.Text)
+	}
+	failure := toolMsg.ToolResult.Failure
+	if failure == nil || failure.Code != domain.ErrorTool {
+		t.Fatalf("tool result failure = %+v, want tool_error", failure)
+	}
+	if failure.Message != "tool invocation timed out" {
+		t.Errorf("tool result failure message = %q, want the timeout reason", failure.Message)
+	}
+	// The failure carries the complete correlation identity.
+	toolStep := snap.Steps[1]
+	if failure.Ref != handle.Ref() || failure.StepID != toolStep.ID || failure.ToolCallID != "call-1" {
+		t.Errorf("tool result failure = %+v, want Ref %v, StepID %q, ToolCallID %q", failure, handle.Ref(), toolStep.ID, "call-1")
+	}
+	if toolStep.Failure == nil || *toolStep.Failure != *failure {
+		t.Errorf("tool step failure = %+v, want the same correlated tool_error", toolStep.Failure)
+	}
+	events, err := drainEvents(t, handle)
+	if err != nil {
+		t.Fatalf("drainEvents = %v", err)
+	}
+	for _, ev := range events {
+		if ev.Type == event.EventToolCompleted {
+			t.Errorf("unexpected tool.completed after a timed-out call")
+		}
+	}
+	var failed *event.Event
+	for i, ev := range events {
+		if ev.Type == event.EventToolFailed {
+			failed = &events[i]
+		}
+	}
+	if failed == nil || failed.Failure == nil || failed.Failure.Code != domain.ErrorTool {
+		t.Errorf("tool.failed event = %+v, want the tool_error", failed)
+	}
+}
+
+func TestExecutorErrorCarriesCorrelation(t *testing.T) {
+	mem := memory.New()
+	executor := newScriptedExecutor(func(call domain.ToolCall) (string, error) {
+		return "", errors.New("executor blew up")
+	})
+	registry := newScriptedRegistry()
+	registry.add("calculator", calculatorDef(), executor)
+	kernel := mustKernel(t,
+		newScriptedModel(
+			scriptToolCallsResponse(nil, domain.ToolCall{ID: "call-1", Name: "calculator", Arguments: `{"a":2,"b":2}`}),
+			scriptStopResponse("done", nil),
+		),
+		registry, mem)
+
+	handle := mustStart(t, kernel, testRequest(testAgent("calculator"), "add"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCompleted {
+		t.Fatalf("Run status = %v, want completed (an executor error is a recoverable tool result)", result.Status)
+	}
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	toolMsg := snap.Transcript[2]
+	if toolMsg.ToolResult == nil || toolMsg.ToolResult.Failure == nil {
+		t.Fatalf("tool message = %+v, want a failure result", toolMsg)
+	}
+	failure := toolMsg.ToolResult.Failure
+	if failure.Code != domain.ErrorTool || failure.Message != "tool execution failed" {
+		t.Errorf("tool result failure = %+v, want the fixed tool_error", failure)
+	}
+	// The executor's error text is never surfaced.
+	if strings.Contains(failure.Message, "blew up") {
+		t.Errorf("tool result failure message = %q, must not echo the executor error", failure.Message)
+	}
+	toolStep := snap.Steps[1]
+	if failure.Ref != handle.Ref() || failure.StepID != toolStep.ID || failure.ToolCallID != "call-1" {
+		t.Errorf("tool result failure = %+v, want Ref %v, StepID %q, ToolCallID %q", failure, handle.Ref(), toolStep.ID, "call-1")
+	}
+	events, err := drainEvents(t, handle)
+	if err != nil {
+		t.Fatalf("drainEvents = %v", err)
+	}
+	var failed *event.Event
+	for i, ev := range events {
+		if ev.Type == event.EventToolFailed {
+			failed = &events[i]
+		}
+	}
+	if failed == nil || failed.Failure == nil || failed.Failure.Ref != handle.Ref() || failed.Failure.StepID != toolStep.ID || failed.Failure.ToolCallID != "call-1" {
+		t.Errorf("tool.failed event failure = %+v, want the correlated tool_error", failed)
+	}
+}
+
+func TestInvariantErrorCarriesCorrelation(t *testing.T) {
+	mem := memory.New()
+	executor := newScriptedExecutor(func(call domain.ToolCall) (string, error) {
+		return "", tool.ErrToolInvariant
+	})
+	registry := newScriptedRegistry()
+	registry.add("calculator", calculatorDef(), executor)
+	kernel := mustKernel(t,
+		newScriptedModel(
+			scriptToolCallsResponse(nil, domain.ToolCall{ID: "call-1", Name: "calculator", Arguments: `{"a":2,"b":2}`}),
+			scriptStopResponse("done", nil),
+		),
+		registry, mem)
+
+	handle := mustStart(t, kernel, testRequest(testAgent("calculator"), "add"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed || result.Failure == nil || result.Failure.Code != domain.ErrorInternal {
+		t.Fatalf("Run result = %+v, want failed with internal_error", result)
+	}
+	// The fatal failure names the Run, the tool step, and the call.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	toolStep := snap.Steps[1]
+	if result.Failure.Ref != handle.Ref() || result.Failure.StepID != toolStep.ID || result.Failure.ToolCallID != "call-1" {
+		t.Errorf("Run failure = %+v, want Ref %v, StepID %q, ToolCallID %q", result.Failure, handle.Ref(), toolStep.ID, "call-1")
+	}
+	if toolStep.Failure == nil || *toolStep.Failure != *result.Failure {
+		t.Errorf("tool step failure = %+v, want the same correlated internal_error", toolStep.Failure)
 	}
 }

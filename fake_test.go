@@ -150,12 +150,15 @@ func scriptToolCallsResponse(usage *domain.Usage, calls ...domain.ToolCall) []sc
 // scriptedModel is a deterministic scripted model with
 // per-invocation scripts: each Stream call consumes the next script
 // in the queue. It records a deep copy of every request it receives,
-// so tests can assert what the engine asked for.
+// so tests can assert what the engine asked for. It also records
+// the context each Stream call received, so tests can assert the
+// lifetime context the engine handed out.
 type scriptedModel struct {
-	mu        sync.Mutex
-	scripts   [][]scriptStep
-	requests  []model.Request
-	streamErr error
+	mu         sync.Mutex
+	scripts    [][]scriptStep
+	requests   []model.Request
+	streamCtxs []context.Context
+	streamErr  error
 }
 
 // newScriptedModel returns a model that consumes one script per
@@ -183,6 +186,7 @@ func (m *scriptedModel) Stream(ctx context.Context, request model.Request) (mode
 	recorded := copyScriptRequest(request)
 	m.mu.Lock()
 	m.requests = append(m.requests, recorded)
+	m.streamCtxs = append(m.streamCtxs, ctx)
 	var script []scriptStep
 	if len(m.scripts) > 0 {
 		script, m.scripts = m.scripts[0], m.scripts[1:]
@@ -210,6 +214,16 @@ func (m *scriptedModel) StreamCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.requests)
+}
+
+// StreamContexts returns the contexts the Stream calls received, in
+// call order.
+func (m *scriptedModel) StreamContexts() []context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ctxs := make([]context.Context, len(m.streamCtxs))
+	copy(ctxs, m.streamCtxs)
+	return ctxs
 }
 
 // scriptedStream is a deterministic scripted stream. It emits its
@@ -388,11 +402,13 @@ func (r *scriptedRegistry) Resolve(name string) (domain.ToolDefinition, tool.Exe
 type failingStore struct {
 	store.Store
 
-	mu            sync.Mutex
-	failCommitRun func(n int, change store.Commit) bool
-	failAbortRun  bool
-	commitRuns    int
-	abortRuns     int
+	mu              sync.Mutex
+	failCommitRun   func(n int, change store.Commit) bool
+	failAbortRun    bool
+	commitRuns      int
+	terminalCommits int
+	abortRuns       int
+	gateTerminal    *scriptGate
 }
 
 // newFailingStore wraps base with failure controls off.
@@ -406,7 +422,23 @@ func (s *failingStore) CommitRun(ctx context.Context, change store.Commit) (doma
 	s.commitRuns++
 	n := s.commitRuns
 	fail := s.failCommitRun != nil && s.failCommitRun(n, change)
+	var gate *scriptGate
+	if change.Next.Status.IsTerminal() {
+		s.terminalCommits++
+		// One-shot: only the first terminal commit waits at the
+		// gate, so a retried terminal commit cannot hang the test.
+		gate = s.gateTerminal
+		s.gateTerminal = nil
+	}
 	s.mu.Unlock()
+	if gate != nil {
+		gate.arrive()
+		select {
+		case <-gate.release:
+		case <-ctx.Done():
+			return domain.RunSnapshot{}, ctx.Err()
+		}
+	}
 	if fail {
 		return domain.RunSnapshot{}, errors.New("store: fake commit failure")
 	}
@@ -446,12 +478,67 @@ func (s *failingStore) failNthCommitRun(n int) {
 	s.failCommitRun = func(call int, change store.Commit) bool { return call == n }
 }
 
+// TerminalCommits returns the number of CommitRun calls whose next
+// snapshot is terminal.
+func (s *failingStore) TerminalCommits() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminalCommits
+}
+
 // failTerminalCommits fails every CommitRun whose next snapshot is
 // terminal.
 func (s *failingStore) failTerminalCommits() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failCommitRun = func(call int, change store.Commit) bool { return change.Next.Status.IsTerminal() }
+}
+
+// failFirstTerminalCommit fails only the first CommitRun whose next
+// snapshot is terminal. Later terminal commits succeed: this is how
+// tests prove a failed final commit does not trigger a second
+// terminal write.
+func (s *failingStore) failFirstTerminalCommit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	failed := false
+	s.failCommitRun = func(call int, change store.Commit) bool {
+		if !change.Next.Status.IsTerminal() || failed {
+			return false
+		}
+		failed = true
+		return true
+	}
+}
+
+// failFirstToolResultCommit fails only the first CommitRun whose next
+// transcript contains a tool message: the outcome commit of the
+// first tool result. Later commits succeed.
+func (s *failingStore) failFirstToolResultCommit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	failed := false
+	s.failCommitRun = func(call int, change store.Commit) bool {
+		if failed {
+			return false
+		}
+		for _, msg := range change.Next.Transcript {
+			if msg.Role == domain.MessageRoleTool {
+				failed = true
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// setTerminalGate parks the first terminal CommitRun at gate until
+// the test releases it or its context ends. It must be called
+// before the Run starts.
+func (s *failingStore) setTerminalGate(gate *scriptGate) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gateTerminal = gate
 }
 
 // testAgent returns an agent definition for tests: one agent with

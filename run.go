@@ -26,13 +26,17 @@ type preparedTool struct {
 
 // runFailure is a terminal decision produced inside a model round or
 // a tool batch: the main loop must end the Run with it. status is
-// Failed or Cancelled. storage reports a Store commit failure: the
-// loop must try a legal Failed/storage_error terminal commit first,
-// and only then the exceptional cleanup path.
+// Failed or Cancelled. storage reports a non-terminal Store commit
+// failure: the loop must try a legal Failed/storage_error terminal
+// commit first, and only then the exceptional cleanup path. terminal
+// reports that the final terminal commit itself failed: a second
+// terminal write must never be attempted, and the loop goes directly
+// to the exceptional cleanup path.
 type runFailure struct {
-	status  domain.RunStatus
-	failure *domain.RunError
-	storage bool
+	status   domain.RunStatus
+	failure  *domain.RunError
+	storage  bool
+	terminal bool
 }
 
 // errRunContextEnded marks a model or tool invocation that ended
@@ -192,6 +196,12 @@ func resultFromSnapshot(snap domain.RunSnapshot) domain.RunResult {
 // Every path ends the Run through exactly one terminal resolution
 // and then returns.
 func (r *runState) run() {
+	// Release the lifetime context when execution exits, whatever
+	// the outcome: a completed Run must not retain its timer and
+	// parent cancellation registration until the configured Timeout.
+	// Cancelling here cannot change the terminal outcome, which is
+	// already decided before run returns.
+	defer r.cancel()
 	// Cancellation before start: commit Created to Cancelled (or the
 	// context outcome) directly, never entering Running and never
 	// invoking anything external.
@@ -292,8 +302,15 @@ func (r *runState) afterCommitError() *runFailure {
 }
 
 // terminateFailure ends the Run with the terminal decision produced
-// inside a round or batch.
+// inside a round or batch. A failed terminal commit goes directly to
+// the exceptional cleanup path: a second terminal write must never be
+// attempted, so a Store that fails only the Completed commit cannot
+// publish history or notices through a retried Failed commit.
 func (r *runState) terminateFailure(f *runFailure) {
+	if f.terminal {
+		r.terminateExceptional()
+		return
+	}
 	if f.storage {
 		r.terminateStorage()
 		return
@@ -376,18 +393,28 @@ func (r *runState) terminateExceptional() {
 	snap.Phase = ""
 	snap.EndedAt = time.Now().UTC()
 	snap.Failure = failure
+	// The live result carries the actual valid usage accounting,
+	// including an attempt whose completed report arrived but whose
+	// terminal commit failed: the last committed snapshot cannot
+	// hold it, but the attempt did happen. No uncommitted final
+	// text is exposed.
+	snap.Usage = r.usage
 	finalizeRunningSteps(&snap, domain.RunStatusFailed, failure)
 	r.emit(event.EventRunFailed, func(ev *event.Event) { ev.Failure = failure })
 	r.resolve(snap)
 }
 
 // resolve publishes the terminal snapshot and closes done. The
-// terminal result is published before done is closed, so a Wait
-// that observes done always finds it. Resolve is idempotent by
-// construction: the loop resolves exactly once, and the Once guards
-// a programming error from closing done twice.
+// lifetime context is released before done closes, so a Wait that
+// observes done always finds the adapter-visible contexts ended:
+// the lifetime context is the parent of every invocation context
+// the Run handed out. The terminal result is published before done
+// is closed, so a Wait that observes done always finds it. Resolve
+// is idempotent by construction: the loop resolves exactly once, and
+// the Once guards a programming error from closing done twice.
 func (r *runState) resolve(snap domain.RunSnapshot) {
 	r.resolveOnce.Do(func() {
+		r.cancel()
 		terminal := snap.Clone()
 		r.mu.Lock()
 		r.terminal = &terminal
@@ -407,7 +434,26 @@ func finalizeRunningSteps(snap *domain.RunSnapshot, status domain.RunStatus, fai
 			continue
 		}
 		snap.Steps[i].EndedAt = now
-		snap.Steps[i].Failure = failure.Clone()
+		stepFailure := failure.Clone()
+		// Enrich the step's failure with the step's own identity
+		// where the terminal error does not already carry it: a
+		// Run-level error (context outcome, usage protocol error)
+		// knows the Run but not the active step. The RunRef is
+		// always the enclosing Run's. Never overwrite an identity
+		// the error already carries: it may name a different step
+		// or call than the one still Running here.
+		if stepFailure != nil {
+			if stepFailure.Ref == (domain.RunRef{}) {
+				stepFailure.Ref = snap.Ref
+			}
+			if stepFailure.StepID == "" {
+				stepFailure.StepID = snap.Steps[i].ID
+			}
+			if stepFailure.ToolCallID == "" && snap.Steps[i].ToolCallID != "" {
+				stepFailure.ToolCallID = snap.Steps[i].ToolCallID
+			}
+		}
+		snap.Steps[i].Failure = stepFailure
 		if status == domain.RunStatusCancelled {
 			snap.Steps[i].Status = domain.StepStatusCancelled
 		} else {

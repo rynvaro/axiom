@@ -3,7 +3,9 @@ package axiom_test
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,6 +261,16 @@ func TestUnsuccessfulCompletionFailsRun(t *testing.T) {
 			if result.Failure == nil || result.Failure.Code != domain.ErrorModel {
 				t.Fatalf("Run failure = %+v, want model_error", result.Failure)
 			}
+			// The reason names the termination: length and
+			// content_filter are distinct fixed safe reasons, not
+			// one generic message.
+			wantMessage := "model invocation ended: output length limit"
+			if reason == model.FinishReasonContentFilter {
+				wantMessage = "model invocation ended: content filter"
+			}
+			if result.Failure.Message != wantMessage {
+				t.Errorf("Run failure message = %q, want %q", result.Failure.Message, wantMessage)
+			}
 			// The reported usage counts once, even though the
 			// completion was unsuccessful.
 			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 8 || result.Usage.Output.KnownSum != 2 {
@@ -381,6 +393,21 @@ func TestInvalidUsageIsProtocolError(t *testing.T) {
 	// The attempt counts, but the invalid totals are not applied.
 	if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 {
 		t.Errorf("usage = %+v, want 1 invocation with no applied totals", result.Usage)
+	}
+	// The protocol error names the Run and the model step.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if len(snap.Steps) != 1 {
+		t.Fatalf("GetRun steps = %+v, want one model step", snap.Steps)
+	}
+	step := snap.Steps[0]
+	if result.Failure.Ref != handle.Ref() || result.Failure.StepID != step.ID {
+		t.Errorf("Run failure = %+v, want Ref %v and StepID %q", result.Failure, handle.Ref(), step.ID)
+	}
+	if step.Failure == nil || *step.Failure != *result.Failure {
+		t.Errorf("model step failure = %+v, want the same correlated protocol_error", step.Failure)
 	}
 }
 
@@ -535,5 +562,236 @@ func TestModelStepVisibleAfterRound(t *testing.T) {
 	}
 	if snap.Steps[0].ID == "" || snap.Steps[0].EndedAt.IsZero() {
 		t.Errorf("model step = %+v, want an ID and an end time", snap.Steps[0])
+	}
+}
+
+// timeoutCompletedStream returns a completed event only after its
+// context ends: a nonconforming adapter that reports success for a
+// timed-out invocation.
+type timeoutCompletedStream struct {
+	mu       sync.Mutex
+	usage    *domain.Usage
+	returned bool
+}
+
+func (s *timeoutCompletedStream) Next(ctx context.Context) (model.Event, error) {
+	<-ctx.Done()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.returned {
+		return model.Event{}, io.EOF
+	}
+	s.returned = true
+	return model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop, Usage: s.usage}, nil
+}
+
+func (s *timeoutCompletedStream) Close() error { return nil }
+
+// timeoutCompletedModel returns a timeoutCompletedStream on every
+// Stream call.
+type timeoutCompletedModel struct {
+	usage *domain.Usage
+}
+
+func (m *timeoutCompletedModel) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
+	return &timeoutCompletedStream{usage: m.usage}, nil
+}
+
+func TestCompletedAfterInvocationTimeoutIsRejected(t *testing.T) {
+	mem := memory.New()
+	kernel := mustKernel(t, &timeoutCompletedModel{usage: usageOf(10, 5)}, newScriptedRegistry(), mem)
+
+	// The invocation timeout fires while the stream waits for its
+	// context to end; the stream then returns a completed event
+	// with a valid usage report. The answer must be rejected: the
+	// timeout wins, nothing is committed, and no tools execute.
+	req := testRequest(testAgent(), "hi")
+	req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 30 * time.Second, InvocationTimeout: 50 * time.Millisecond}
+	handle := mustStart(t, kernel, req)
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed || result.Failure == nil || result.Failure.Code != domain.ErrorModel {
+		t.Fatalf("Run result = %+v, want failed with model_error", result)
+	}
+	if result.Failure.Message != "model invocation timed out" {
+		t.Errorf("Run failure message = %q, want the timeout reason", result.Failure.Message)
+	}
+	// The valid usage report is preserved even though the
+	// completed response is rejected: the attempt happened.
+	if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 10 || result.Usage.Output.KnownSum != 5 || result.Usage.Total.KnownSum != 15 {
+		t.Errorf("usage = %+v, want 1 invocation with input 10, output 5, total 15", result.Usage)
+	}
+	if result.Final != nil {
+		t.Errorf("final message = %+v, want nil (no answer is committed after a timeout)", result.Final)
+	}
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if len(snap.Transcript) != 1 {
+		t.Errorf("transcript has %d messages, want 1 (no assistant message was committed)", len(snap.Transcript))
+	}
+}
+
+// nonconformingStream returns scripted events without consulting
+// its context: it models an adapter that ignores cancellation. Next
+// calls are counted, so tests can prove the engine stops consuming.
+// When gate is set, the first Next waits at the gate (ignoring its
+// context) until the test releases it.
+type nonconformingStream struct {
+	mu     sync.Mutex
+	events []model.Event
+	calls  int
+	gate   *scriptGate
+}
+
+func newNonconformingStream(events []model.Event, gate *scriptGate) *nonconformingStream {
+	return &nonconformingStream{events: events, gate: gate}
+}
+
+func (s *nonconformingStream) Next(ctx context.Context) (model.Event, error) {
+	s.mu.Lock()
+	s.calls++
+	pos := s.calls - 1
+	s.mu.Unlock()
+	if pos == 0 && s.gate != nil {
+		s.gate.arrive()
+		<-s.gate.release
+	}
+	// The context is deliberately ignored: this adapter does not
+	// honor cancellation.
+	_ = ctx
+	if pos >= len(s.events) {
+		return model.Event{}, io.EOF
+	}
+	return s.events[pos], nil
+}
+
+func (s *nonconformingStream) Close() error { return nil }
+
+// Calls returns the number of Next calls received.
+func (s *nonconformingStream) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// nonconformingModel returns the same nonconforming stream on every
+// Stream call.
+type nonconformingModel struct {
+	stream *nonconformingStream
+}
+
+func (m *nonconformingModel) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
+	return m.stream, nil
+}
+
+func TestDeltaAfterCancellationStopsConsumption(t *testing.T) {
+	mem := memory.New()
+	gate := newScriptGate()
+	stream := newNonconformingStream([]model.Event{
+		{Kind: model.ModelEventTextDelta, TextDelta: "hello"},
+		{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop},
+	}, gate)
+	kernel := mustKernel(t, &nonconformingModel{stream: stream}, newScriptedRegistry(), mem)
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	handle, err := kernel.Start(parent, testRequest(testAgent(), "hi"))
+	if err != nil {
+		t.Fatalf("Start should not fail: %v", err)
+	}
+	select {
+	case <-gate.Entered():
+	case <-time.After(testTimeout):
+		t.Fatal("Run did not reach the model stream")
+	}
+	// The Run is parked inside Next when the parent is cancelled.
+	// The adapter returns a delta anyway; the engine must stop
+	// without calling Next again.
+	cancelParent()
+	gate.Release()
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCancelled {
+		t.Fatalf("Run status = %v, want cancelled", result.Status)
+	}
+	if result.Failure == nil || result.Failure.Code != domain.ErrorCancelled {
+		t.Fatalf("Run failure = %+v, want cancelled", result.Failure)
+	}
+	if stream.Calls() != 1 {
+		t.Errorf("stream Next calls = %d, want 1 (no consumption after cancellation)", stream.Calls())
+	}
+	if result.Final != nil {
+		t.Errorf("final message = %+v, want nil (the partial delta was never committed)", result.Final)
+	}
+}
+
+// nilStreamModel returns a nil stream with a nil error from Stream:
+// a malformed adapter. typed selects a typed-nil stream instead of
+// an untyped nil.
+type nilStreamModel struct {
+	typed bool
+}
+
+func (m *nilStreamModel) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
+	if m.typed {
+		var stream *scriptedStream
+		return stream, nil
+	}
+	return nil, nil
+}
+
+func TestNilStreamIsProtocolError(t *testing.T) {
+	for _, typed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "nil", true: "typed-nil"}[typed], func(t *testing.T) {
+			mem := memory.New()
+			kernel := mustKernel(t, &nilStreamModel{typed: typed}, newScriptedRegistry(), mem)
+
+			handle := mustStart(t, kernel, testRequest(testAgent(), "hi"))
+			result := waitResult(t, handle)
+			if result.Status != domain.RunStatusFailed || result.Failure == nil || result.Failure.Code != domain.ErrorProtocol {
+				t.Fatalf("Run result = %+v, want failed with protocol_error", result)
+			}
+			// The invocation was attempted, so it counts.
+			if result.Usage.ModelInvocations != 1 {
+				t.Errorf("ModelInvocations = %d, want 1 (the attempt counts)", result.Usage.ModelInvocations)
+			}
+		})
+	}
+}
+
+func TestCancellationDuringActiveStepCarriesCorrelation(t *testing.T) {
+	mem := memory.New()
+	gate := newScriptGate()
+	kernel := mustKernel(t,
+		newScriptedModel([]scriptStep{scriptGateStep(gate), scriptTextDelta("done"), scriptCompleted(model.FinishReasonStop, nil)}),
+		newScriptedRegistry(), mem)
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	handle, err := kernel.Start(parent, testRequest(testAgent(), "hi"))
+	if err != nil {
+		t.Fatalf("Start should not fail: %v", err)
+	}
+	select {
+	case <-gate.Entered():
+	case <-time.After(testTimeout):
+		t.Fatal("Run did not reach the model gate")
+	}
+	// Cancel while the model step is Running: the step's failure
+	// must name the Run and the step itself.
+	cancelParent()
+	gate.Release()
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCancelled || result.Failure == nil || result.Failure.Code != domain.ErrorCancelled {
+		t.Fatalf("Run result = %+v, want cancelled", result)
+	}
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	if len(snap.Steps) != 1 {
+		t.Fatalf("GetRun steps = %+v, want one model step", snap.Steps)
+	}
+	step := snap.Steps[0]
+	if step.Failure == nil || step.Failure.Ref != handle.Ref() || step.Failure.StepID != step.ID {
+		t.Errorf("model step failure = %+v, want Ref %v and StepID %q", step.Failure, handle.Ref(), step.ID)
 	}
 }

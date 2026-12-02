@@ -82,7 +82,7 @@ func (r *runState) executeCall(resp *modelResponse, call domain.ToolCall) *runFa
 	if r.ctx.Err() != nil {
 		return ctxRunFailure(r)
 	}
-	result, fatal := mapExecutorError(invCtx, err, resp.stepID, call.ID, text)
+	result, fatal := mapExecutorError(r.ref, invCtx, err, resp.stepID, stepID, call.ID, text)
 	if fatal != nil {
 		// A fatal invariant failure ends the Run at once, with no
 		// fabricated tool result for this call and no further calls
@@ -163,34 +163,65 @@ func toolMessage(ref domain.RunRef, msgID, modelStepID string, result *domain.To
 // the Run deadline or cancellation outcome wins regardless of the
 // executor error or apparent success. The remaining order is the
 // specification's: (1) the tool invariant sentinel is a fatal
-// internal error; (2) only the invocation context deadline expired
-// is an ordinary tool error (timeout); (3) any other non-nil error
-// is an ordinary tool error, even when it wraps context errors while
-// the contexts remain active; (4) nil error with live contexts is
-// success, and the returned text is the result. Returned text is
-// ignored on error. Tool error messages are fixed safe values:
-// executor-supplied error text is never surfaced to the model or
-// the event stream.
-func mapExecutorError(invCtx context.Context, err error, modelStepID, callID, text string) (*domain.ToolResult, *runFailure) {
+// internal error; (2) the invocation context ended: the call did
+// not complete, so any returned text is discarded and the result is
+// an ordinary tool error, distinguishing a timeout from other
+// invocation cancellation; (3) any other non-nil error is an
+// ordinary tool error, even when it wraps context errors while the
+// contexts remain active; (4) nil error with both contexts live is
+// a success, and the returned text is the result. Tool error
+// messages are fixed safe values: executor-supplied error text is
+// never surfaced to the model or the event stream. Every failure
+// carries the complete correlation identity: the RunRef, the failing
+// tool step, and the tool call. The result itself still carries the
+// model step ID, which identifies the model step that produced the
+// call.
+func mapExecutorError(ref domain.RunRef, invCtx context.Context, err error, modelStepID, stepID, callID, text string) (*domain.ToolResult, *runFailure) {
 	if errors.Is(err, tool.ErrToolInvariant) {
 		return nil, &runFailure{
-			status:  domain.RunStatusFailed,
-			failure: &domain.RunError{Code: domain.ErrorInternal, Message: "tool execution invariant violated"},
+			status: domain.RunStatusFailed,
+			failure: &domain.RunError{
+				Code:       domain.ErrorInternal,
+				Message:    "tool execution invariant violated",
+				Ref:        ref,
+				StepID:     stepID,
+				ToolCallID: callID,
+			},
 		}
+	}
+	if invCtx.Err() != nil {
+		// The invocation context ended before or during the call,
+		// so a (text, nil) return cannot be trusted: the call may
+		// have timed out while its side effect was still in
+		// flight. Discard the text and report a tool error.
+		message := "tool invocation cancelled"
+		if errors.Is(invCtx.Err(), context.DeadlineExceeded) {
+			message = "tool invocation timed out"
+		}
+		return &domain.ToolResult{
+			ModelStepID: modelStepID,
+			CallID:      callID,
+			Failure: &domain.RunError{
+				Code:       domain.ErrorTool,
+				Message:    message,
+				Ref:        ref,
+				StepID:     stepID,
+				ToolCallID: callID,
+			},
+		}, nil
 	}
 	if err == nil {
 		return &domain.ToolResult{ModelStepID: modelStepID, CallID: callID, Text: text}, nil
 	}
-	if invCtx.Err() != nil {
-		return &domain.ToolResult{
-			ModelStepID: modelStepID,
-			CallID:      callID,
-			Failure:     &domain.RunError{Code: domain.ErrorTool, Message: "tool invocation timed out"},
-		}, nil
-	}
 	return &domain.ToolResult{
 		ModelStepID: modelStepID,
 		CallID:      callID,
-		Failure:     &domain.RunError{Code: domain.ErrorTool, Message: "tool execution failed"},
+		Failure: &domain.RunError{
+			Code:       domain.ErrorTool,
+			Message:    "tool execution failed",
+			Ref:        ref,
+			StepID:     stepID,
+			ToolCallID: callID,
+		},
 	}, nil
 }
