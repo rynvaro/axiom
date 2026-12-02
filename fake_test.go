@@ -301,6 +301,12 @@ func newScriptedExecutor(handle func(call domain.ToolCall) (string, error)) *scr
 	return &scriptedExecutor{handle: handle}
 }
 
+// setGate parks Execute at the gate until it is released or the
+// invocation context ends. It must be called before the Run starts.
+func (e *scriptedExecutor) setGate(gate *scriptGate) {
+	e.gate = gate
+}
+
 // Execute implements tool.Executor.
 func (e *scriptedExecutor) Execute(ctx context.Context, call domain.ToolCall) (string, error) {
 	e.mu.Lock()
