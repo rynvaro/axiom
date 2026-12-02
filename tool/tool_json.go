@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // jsonValue is one parsed JSON value. It is the input to schema
@@ -12,16 +15,18 @@ import (
 // representation the tool package uses: schemas and arguments are
 // never validated from encoding/json values directly, because
 // encoding/json accepts duplicate object keys and silently keeps
-// the last one.
+// the last one, and replaces malformed UTF-8 inside strings with
+// U+FFFD instead of rejecting it.
 //
-// Numbers are float64: JSON Schema numeric equality is mathematical,
-// and float64 covers every value a tool argument realistically
-// carries. A number outside float64 range is rejected as invalid
-// JSON; that precision boundary is an explicit v0.0.1 limitation.
+// Numbers keep their exact literal (json.Number): JSON Schema
+// numeric equality is mathematical, and decoding through float64
+// would merge distinct integers and round near-integers into each
+// other. A number literal whose exponent exceeds maxNumberExponent
+// is rejected as a resource-limit failure, not as invalid JSON.
 type jsonValue struct {
 	kind    jsonValueKind
 	boolean bool
-	number  float64
+	number  json.Number
 	str     string
 	array   []jsonValue
 	object  map[string]jsonValue
@@ -38,56 +43,50 @@ const (
 	jsonObject
 )
 
-// equal reports JSON Schema equality: numbers compare mathematically,
-// objects compare by key set regardless of order, arrays compare
-// element by element.
-func (v jsonValue) equal(other jsonValue) bool {
-	if v.kind != other.kind {
-		return false
-	}
+// toAny converts the parsed tree to the any representation the
+// validator consumes. Numbers stay json.Number, so the validator
+// sees the exact literal the caller sent.
+func (v jsonValue) toAny() any {
 	switch v.kind {
 	case jsonNull:
-		return true
+		return nil
 	case jsonBool:
-		return v.boolean == other.boolean
+		return v.boolean
 	case jsonNumber:
-		return v.number == other.number
+		return v.number
 	case jsonString:
-		return v.str == other.str
+		return v.str
 	case jsonArray:
-		if len(v.array) != len(other.array) {
-			return false
-		}
+		out := make([]any, len(v.array))
 		for i := range v.array {
-			if !v.array[i].equal(other.array[i]) {
-				return false
-			}
+			out[i] = v.array[i].toAny()
 		}
-		return true
+		return out
 	case jsonObject:
-		if len(v.object) != len(other.object) {
-			return false
+		out := make(map[string]any, len(v.object))
+		for key, val := range v.object {
+			out[key] = val.toAny()
 		}
-		for key, value := range v.object {
-			otherValue, ok := other.object[key]
-			if !ok || !value.equal(otherValue) {
-				return false
-			}
-		}
-		return true
+		return out
 	default:
-		return false
+		return nil
 	}
 }
 
 // parseStrictJSON parses exactly one JSON value, rejecting malformed
-// JSON, trailing values, and duplicate object keys at any depth. It
-// is built on json.Decoder tokens so the JSON grammar itself stays
-// the standard library's; the duplicate-key tracking is the part
-// encoding/json does not provide.
+// JSON, invalid UTF-8, trailing values, duplicate object keys at
+// any depth, nesting deeper than maxJSONDepth, and number literals
+// beyond maxNumberExponent. It is built on json.Decoder tokens so
+// the JSON grammar itself stays the standard library's; the
+// duplicate-key tracking, the UTF-8 check, and the resource bounds
+// are the parts encoding/json does not provide.
 func parseStrictJSON(data []byte) (jsonValue, error) {
+	if !utf8.Valid(data) {
+		return jsonValue{}, fmt.Errorf("tool: invalid UTF-8 in JSON input")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	value, err := parseStrictValue(dec)
+	dec.UseNumber()
+	value, err := parseStrictValue(dec, 1)
 	if err != nil {
 		return jsonValue{}, err
 	}
@@ -102,7 +101,13 @@ func parseStrictJSON(data []byte) (jsonValue, error) {
 	return value, nil
 }
 
-func parseStrictValue(dec *json.Decoder) (jsonValue, error) {
+// parseStrictValue parses one JSON value at the given nesting depth.
+// The root value is depth 1; deeper values fail closed with a
+// resource-limit error once the depth exceeds maxJSONDepth.
+func parseStrictValue(dec *json.Decoder, depth int) (jsonValue, error) {
+	if depth > maxJSONDepth {
+		return jsonValue{}, fmt.Errorf("%w: JSON nesting depth exceeds %d", ErrResourceLimit, maxJSONDepth)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return jsonValue{}, fmt.Errorf("tool: invalid JSON: %w", err)
@@ -111,9 +116,9 @@ func parseStrictValue(dec *json.Decoder) (jsonValue, error) {
 	case json.Delim:
 		switch t {
 		case '{':
-			return parseStrictObject(dec)
+			return parseStrictObject(dec, depth)
 		case '[':
-			return parseStrictArray(dec)
+			return parseStrictArray(dec, depth)
 		default:
 			return jsonValue{}, fmt.Errorf("tool: invalid JSON: unexpected delimiter %q", t)
 		}
@@ -121,7 +126,10 @@ func parseStrictValue(dec *json.Decoder) (jsonValue, error) {
 		return jsonValue{kind: jsonNull}, nil
 	case bool:
 		return jsonValue{kind: jsonBool, boolean: t}, nil
-	case float64:
+	case json.Number:
+		if err := checkNumberExponent(t); err != nil {
+			return jsonValue{}, err
+		}
 		return jsonValue{kind: jsonNumber, number: t}, nil
 	case string:
 		return jsonValue{kind: jsonString, str: t}, nil
@@ -130,7 +138,25 @@ func parseStrictValue(dec *json.Decoder) (jsonValue, error) {
 	}
 }
 
-func parseStrictObject(dec *json.Decoder) (jsonValue, error) {
+// checkNumberExponent rejects a number literal whose exponent
+// exceeds maxNumberExponent in magnitude. The check runs before the
+// literal is used anywhere, so an absurd exponent can never make
+// exact-number work unbounded. A literal without an exponent, or
+// with an exponent inside the bound, always passes.
+func checkNumberExponent(number json.Number) error {
+	literal := number.String()
+	i := strings.IndexAny(literal, "eE")
+	if i < 0 {
+		return nil
+	}
+	exponent, err := strconv.Atoi(strings.TrimPrefix(literal[i+1:], "+"))
+	if err != nil || exponent > maxNumberExponent || exponent < -maxNumberExponent {
+		return fmt.Errorf("%w: number exponent exceeds %d", ErrResourceLimit, maxNumberExponent)
+	}
+	return nil
+}
+
+func parseStrictObject(dec *json.Decoder, depth int) (jsonValue, error) {
 	object := make(map[string]jsonValue)
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -144,7 +170,7 @@ func parseStrictObject(dec *json.Decoder) (jsonValue, error) {
 		if _, duplicate := object[key]; duplicate {
 			return jsonValue{}, fmt.Errorf("tool: duplicate object key %q", key)
 		}
-		value, err := parseStrictValue(dec)
+		value, err := parseStrictValue(dec, depth+1)
 		if err != nil {
 			return jsonValue{}, err
 		}
@@ -160,10 +186,10 @@ func parseStrictObject(dec *json.Decoder) (jsonValue, error) {
 	return jsonValue{kind: jsonObject, object: object}, nil
 }
 
-func parseStrictArray(dec *json.Decoder) (jsonValue, error) {
+func parseStrictArray(dec *json.Decoder, depth int) (jsonValue, error) {
 	var array []jsonValue
 	for dec.More() {
-		value, err := parseStrictValue(dec)
+		value, err := parseStrictValue(dec, depth+1)
 		if err != nil {
 			return jsonValue{}, err
 		}

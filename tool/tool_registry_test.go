@@ -255,3 +255,73 @@ func TestRejectedCallDoesNotInvokeExecutor(t *testing.T) {
 		t.Errorf("executor call count = %d, want 0", executor.CallCount())
 	}
 }
+
+func TestStaticRegistryTypedNilExecutorRejected(t *testing.T) {
+	// A typed-nil executor (a nil *fakeExecutor stored in the
+	// Executor interface) must be rejected at registration, the
+	// same as a nil interface: the plain == nil check does not
+	// catch it, and the failure would otherwise surface only at
+	// the first call. No binding is installed.
+	registry := tool.NewStaticRegistry()
+	def := calculatorDef(`{"type": "object"}`)
+	var nilExecutor *fakeExecutor
+	if err := registry.Register(def, nilExecutor); err == nil {
+		t.Fatal("Register should reject a typed-nil executor")
+	}
+	if _, _, ok := registry.Resolve("calculator"); ok {
+		t.Error("a rejected registration must not resolve")
+	}
+	// A non-nil executor of the same concrete type still registers.
+	if err := registry.Register(def, newFakeExecutor("ok", nil)); err != nil {
+		t.Fatalf("Register should accept a non-nil executor: %v", err)
+	}
+}
+
+func TestStaticRegistryZeroValueUsable(t *testing.T) {
+	// The exported zero value works without NewStaticRegistry:
+	// the map is initialized lazily on first Register, and Resolve
+	// on an empty registry reports ok == false.
+	var registry tool.StaticRegistry
+	if _, _, ok := registry.Resolve("calculator"); ok {
+		t.Error("Resolve on an empty zero-value registry should report ok == false")
+	}
+	def := calculatorDef(`{"type": "object"}`)
+	if err := registry.Register(def, newFakeExecutor("ok", nil)); err != nil {
+		t.Fatalf("Register on a zero-value registry should not fail: %v", err)
+	}
+	if _, _, ok := registry.Resolve("calculator"); !ok {
+		t.Error("Resolve should find the registered tool")
+	}
+}
+
+func TestStaticRegistryConcurrentRegisterAndResolve(t *testing.T) {
+	// Concurrent Register of distinct names and concurrent Resolve
+	// are safe: every registration lands exactly once, and every
+	// Resolve finds its tool. Run with -race.
+	registry := tool.NewStaticRegistry()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := fmt.Sprintf("tool-%d", i)
+			def := domain.ToolDefinition{Name: name, InputSchema: []byte(`{"type": "object"}`)}
+			if err := registry.Register(def, newFakeExecutor("ok", nil)); err != nil {
+				t.Errorf("concurrent Register(%s) should not fail: %v", name, err)
+				return
+			}
+			for j := 0; j < 20; j++ {
+				if _, _, ok := registry.Resolve(name); !ok {
+					t.Errorf("concurrent Resolve(%s) should find the registered tool", name)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < 8; i++ {
+		if _, _, ok := registry.Resolve(fmt.Sprintf("tool-%d", i)); !ok {
+			t.Errorf("tool-%d should resolve after concurrent registration", i)
+		}
+	}
+}

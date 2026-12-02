@@ -1,6 +1,8 @@
 package tool_test
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/rynvaro/axiom/domain"
@@ -283,6 +285,182 @@ func TestValidateArgumentsCustomRegistryDefinition(t *testing.T) {
 				t.Error("ValidateArguments should fail")
 			}
 			if !c.wantErr && err != nil {
+				t.Errorf("ValidateArguments should pass: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateArgumentsNumericRegression(t *testing.T) {
+	// Regression tests for review 6145084819 (PR #20): the numeric
+	// cases the float64 implementation got wrong. JSON Schema
+	// numeric equality is mathematical: adjacent large integers are
+	// distinct, equivalent spellings of the same value are equal,
+	// and a near-integer or tiny fraction is not an integer. These
+	// run through the public validation path.
+	intSchema := calculatorDef(`{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": false}`)
+	enumSchema := calculatorDef(`{"type": "object", "properties": {"n": {"enum": [9007199254740992]}}, "required": ["n"], "additionalProperties": false}`)
+	enumZeroSchema := calculatorDef(`{"type": "object", "properties": {"n": {"enum": [0]}}, "required": ["n"], "additionalProperties": false}`)
+	nestedEnumSchema := calculatorDef(`{"type": "object", "properties": {"o": {"type": "object", "properties": {"n": {"enum": [9007199254740992]}}, "required": ["n"], "additionalProperties": false}}, "required": ["o"], "additionalProperties": false}`)
+	cases := []struct {
+		name    string
+		def     domain.ToolDefinition
+		args    string
+		wantErr bool
+	}{
+		{"enum adjacent large integers are distinct", enumSchema, `{"n": 9007199254740993}`, true},
+		{"enum exact large integer", enumSchema, `{"n": 9007199254740992}`, false},
+		{"enum equivalent spelling float", enumSchema, `{"n": 9007199254740992.0}`, false},
+		{"enum equivalent spelling exponent", enumSchema, `{"n": 9.007199254740992e15}`, false},
+		{"nested enum adjacent large integers are distinct", nestedEnumSchema, `{"o": {"n": 9007199254740993}}`, true},
+		{"nested enum exact large integer", nestedEnumSchema, `{"o": {"n": 9007199254740992}}`, false},
+		{"near-integer is not an integer", intSchema, `{"a": 1.00000000000000001}`, true},
+		{"tiny fraction is not an integer", intSchema, `{"a": 1e-400}`, true},
+		{"1.0 is an integer", intSchema, `{"a": 1.0}`, false},
+		{"1e0 is an integer", intSchema, `{"a": 1e0}`, false},
+		{"1 is an integer", intSchema, `{"a": 1}`, false},
+		{"tiny fraction does not equal enum 0", enumZeroSchema, `{"n": 1e-400}`, true},
+		{"0 equals enum 0", enumZeroSchema, `{"n": 0}`, false},
+		{"negative integer", intSchema, `{"a": -5}`, false},
+		{"negative fraction is not an integer", intSchema, `{"a": -5.5}`, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := tool.ValidateArguments(c.def, c.args)
+			if c.wantErr && err == nil {
+				t.Errorf("ValidateArguments(%s) should fail", c.args)
+			}
+			if !c.wantErr && err != nil {
+				t.Errorf("ValidateArguments(%s) should pass: %v", c.args, err)
+			}
+		})
+	}
+}
+
+func TestValidateInvalidUTF8(t *testing.T) {
+	// Malformed UTF-8 inside a JSON string is rejected through the
+	// public path, in both a schema and arguments. A validly
+	// encoded U+FFFD is data and must pass.
+	badSchema := domain.ToolDefinition{
+		Name:        "calculator",
+		InputSchema: []byte("{\"type\": \"object\", \"description\": \"x\xffy\"}"),
+	}
+	if err := tool.ValidateDefinition(badSchema); err == nil {
+		t.Error("ValidateDefinition should reject invalid UTF-8 in a schema")
+	}
+	def := calculatorDef(`{"type": "object", "properties": {"a": {"type": "string"}}}`)
+	if err := tool.ValidateArguments(def, "{\"a\": \"x\xffy\"}"); err == nil {
+		t.Error("ValidateArguments should reject invalid UTF-8 in arguments")
+	}
+	if err := tool.ValidateArguments(def, `{"a": "�"}`); err != nil {
+		t.Errorf("ValidateArguments should accept a validly encoded U+FFFD: %v", err)
+	}
+}
+
+func TestValidateResourceLimits(t *testing.T) {
+	// The resource bounds are enforced through the public path and
+	// reported as resource-limit failures, never as validation
+	// mismatches.
+	oversizedSchema := calculatorDef(`{"type": "object", "description": "` + strings.Repeat("x", 70*1024) + `"}`)
+	if err := tool.ValidateDefinition(oversizedSchema); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("oversized schema error = %v, want a resource-limit error", err)
+	}
+	def := calculatorDef(`{"type": "object", "properties": {"a": {"type": "string"}}}`)
+	oversizedArgs := `{"a": "` + strings.Repeat("x", 1024*1024+1) + `"}`
+	if err := tool.ValidateArguments(def, oversizedArgs); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("oversized arguments error = %v, want a resource-limit error", err)
+	}
+	// Nesting beyond the depth bound fails closed as a resource
+	// limit; nesting inside it validates normally.
+	deepDef := calculatorDef(`{"type": "object", "properties": {"a": {"type": "array", "items": {}}}}`)
+	deepArgs := `{"a": ` + strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + `}`
+	if err := tool.ValidateArguments(deepDef, deepArgs); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("over-deep arguments error = %v, want a resource-limit error", err)
+	}
+	shallowArgs := `{"a": ` + strings.Repeat("[", 999) + strings.Repeat("]", 999) + `}`
+	if err := tool.ValidateArguments(deepDef, shallowArgs); err != nil {
+		t.Errorf("arguments at depth 1000 should validate: %v", err)
+	}
+	// An exponent beyond the bound is a resource-limit failure,
+	// not a type mismatch: the value is unrepresentable within the
+	// bound, not the wrong kind. A large but in-bound exponent is
+	// a valid integer.
+	intDef := calculatorDef(`{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}`)
+	if err := tool.ValidateArguments(intDef, `{"a": 1e1001}`); !errors.Is(err, tool.ErrResourceLimit) {
+		t.Errorf("over-exponent arguments error = %v, want a resource-limit error", err)
+	}
+	if err := tool.ValidateArguments(intDef, `{"a": 1e308}`); err != nil {
+		t.Errorf("1e308 should validate as an integer: %v", err)
+	}
+}
+
+func TestPrepareReuse(t *testing.T) {
+	// Prepare once, validate many calls: the prepared validator is
+	// reused for every call, and Definition returns an owned copy.
+	def := calculatorDef(`{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}`)
+	prepared, err := tool.Prepare(def)
+	if err != nil {
+		t.Fatalf("Prepare should not fail: %v", err)
+	}
+	if err := prepared.ValidateArguments(`{"a": 1}`); err != nil {
+		t.Errorf("valid arguments should pass: %v", err)
+	}
+	if err := prepared.ValidateArguments(`{"a": "x"}`); err == nil {
+		t.Error("invalid arguments should fail")
+	}
+	if err := prepared.ValidateArguments(`{"a": 2}`); err != nil {
+		t.Errorf("a second valid call should pass: %v", err)
+	}
+	definition := prepared.Definition()
+	if definition.Name != "calculator" {
+		t.Errorf("prepared definition name = %q, want %q", definition.Name, "calculator")
+	}
+	definition.InputSchema[0] = 'X'
+	again := prepared.Definition()
+	if string(again.InputSchema) != `{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}` {
+		t.Errorf("mutating a returned definition must not affect the validator: %q", again.InputSchema)
+	}
+}
+
+func TestPrepareCustomRegistryDefinition(t *testing.T) {
+	// A host-supplied custom Registry returns definitions the
+	// kernel never validated at registration. The Engine prepares
+	// the validator from the resolved definition itself, so the
+	// same path covers built-in and custom registries.
+	good := calculatorDef(`{"type": "object", "properties": {"a": {"type": "number"}}, "required": ["a"]}`)
+	bad := calculatorDef(`{"type": "object", "properties": {"a": {"type": "string", "format": "email"}}}`)
+	for _, c := range []struct {
+		name    string
+		def     domain.ToolDefinition
+		args    string
+		wantErr bool
+	}{
+		{"custom registry valid definition and args", good, `{"a": 1}`, false},
+		{"custom registry valid definition, bad args", good, `{"a": "x"}`, true},
+		{"custom registry invalid definition", bad, `{"a": "x@y.z"}`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			registry := &customRegistry{definition: c.def, executor: newFakeExecutor("ok", nil)}
+			resolved, _, ok := registry.Resolve(c.def.Name)
+			if !ok {
+				t.Fatal("custom registry should resolve the tool")
+			}
+			prepared, err := tool.Prepare(resolved)
+			if c.wantErr {
+				// The failure may come from preparation (invalid
+				// definition) or from validation (bad args).
+				if err == nil {
+					err = prepared.ValidateArguments(c.args)
+				}
+				if err == nil {
+					t.Error("Prepare/ValidateArguments should fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Prepare should not fail: %v", err)
+			}
+			if err := prepared.ValidateArguments(c.args); err != nil {
 				t.Errorf("ValidateArguments should pass: %v", err)
 			}
 		})
