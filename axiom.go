@@ -8,7 +8,8 @@
 // The shared execution vocabulary lives in the domain package and the
 // port interfaces in the store, model, tool, and event packages, as
 // decided in docs/proposals/0002-package-architecture.md. This package
-// currently holds the public RunHandle interface; the execution engine
-// follows in issue #9, so there is still no runnable kernel or released
-// stable API.
+// holds the public API — Kernel with Start and GetRun, the RunHandle
+// interface — and the execution engine itself (issue #9). The kernel
+// runs offline with the injected ports; the API is pre-v1 and not yet
+// a released stable API.
 package axiom
