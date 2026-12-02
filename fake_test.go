@@ -135,8 +135,8 @@ func scriptStopResponse(text string, usage *domain.Usage) []scriptStep {
 // the given calls, in declared order. Each call's arguments are
 // emitted in two fragments, so assembly by CallID is exercised.
 // The calls carry their IDs and names; Arguments holds the complete
-// JSON text to split.
-func scriptToolCallsResponse(calls ...domain.ToolCall) []scriptStep {
+// JSON text to split. The completed event carries usage when given.
+func scriptToolCallsResponse(usage *domain.Usage, calls ...domain.ToolCall) []scriptStep {
 	steps := make([]scriptStep, 0, len(calls)*3+1)
 	for _, call := range calls {
 		steps = append(steps, scriptCallStart(call.ID, call.Name))
@@ -144,7 +144,7 @@ func scriptToolCallsResponse(calls ...domain.ToolCall) []scriptStep {
 		steps = append(steps, scriptArgsDelta(call.ID, call.Arguments[:half]))
 		steps = append(steps, scriptArgsDelta(call.ID, call.Arguments[half:]))
 	}
-	return append(steps, scriptCompleted(model.FinishReasonToolCalls, nil))
+	return append(steps, scriptCompleted(model.FinishReasonToolCalls, usage))
 }
 
 // scriptedModel is a deterministic scripted model with
@@ -538,6 +538,12 @@ func drainEvents(t *testing.T, handle axiom.RunHandle) ([]event.Event, error) {
 			return events, err
 		}
 		events = append(events, ev)
+		// The terminal event marks exhaustion: the stream yields
+		// io.EOF after it, so stop here.
+		switch ev.Type {
+		case event.EventRunCompleted, event.EventRunFailed, event.EventRunCancelled:
+			return events, nil
+		}
 	}
 }
 
@@ -555,7 +561,9 @@ func int64ptr(n int64) *int64 { return &n }
 // usageOf builds a Usage reporting the given input and output token
 // counts.
 func usageOf(in, out int64) *domain.Usage {
-	return &domain.Usage{InputTokens: int64ptr(in), OutputTokens: int64ptr(out)}
+	// The fake model reports all three dimensions consistently,
+	// so the total is the sum of input and output.
+	return &domain.Usage{InputTokens: int64ptr(in), OutputTokens: int64ptr(out), TotalTokens: int64ptr(in + out)}
 }
 
 // copyScriptEvent returns an independent copy of ev, preserving the
