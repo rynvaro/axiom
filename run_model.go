@@ -153,9 +153,29 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 	announced := make(map[string]int)
 	// One argument builder per announced call: fragments are
 	// appended as they arrive and materialized once, when the
-	// response completes.
-	argBuilders := make([]strings.Builder, 0)
+	// response completes. The slice holds pointers: appending to
+	// the slice copies its elements, and a strings.Builder that
+	// has been written to must never be copied by value
+	// ("strings: illegal use of non-zero Builder copied by
+	// value"), which an interleaved stream would trigger when
+	// the slice grows.
+	argBuilders := make([]*strings.Builder, 0)
 	for {
+		// Check context before initiating each Next, not only
+		// after it returns: Stream may return a stream after its
+		// invocation context already expired, and cancellation may
+		// land while a preceding fragment is processed. The
+		// stream's deferred Close is already installed, so
+		// returning here still closes it. The invocation was
+		// attempted, so it counts once.
+		if err := r.ctx.Err(); err != nil {
+			_ = r.usage.Add(nil)
+			return nil, ctxRunFailure(r)
+		}
+		if invCtx.Err() != nil {
+			_ = r.usage.Add(nil)
+			return nil, modelFailure(r.ref, "model invocation timed out")
+		}
 		ev, err := stream.Next(invCtx)
 		if err != nil {
 			_ = r.usage.Add(nil)
@@ -209,7 +229,7 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 			}
 			announced[ev.CallID] = len(resp.calls)
 			resp.calls = append(resp.calls, domain.ToolCall{ID: ev.CallID, Name: ev.ToolName})
-			argBuilders = append(argBuilders, strings.Builder{})
+			argBuilders = append(argBuilders, new(strings.Builder))
 		case model.ModelEventToolArgumentsDelta:
 			idx, ok := announced[ev.CallID]
 			if !ok {

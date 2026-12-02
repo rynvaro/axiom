@@ -9,6 +9,7 @@ import (
 
 	"github.com/rynvaro/axiom/domain"
 	"github.com/rynvaro/axiom/event"
+	"github.com/rynvaro/axiom/model"
 	"github.com/rynvaro/axiom/store/memory"
 	"github.com/rynvaro/axiom/tool"
 )
@@ -596,5 +597,66 @@ func TestInvariantErrorCarriesCorrelation(t *testing.T) {
 	}
 	if toolStep.Failure == nil || *toolStep.Failure != *result.Failure {
 		t.Errorf("tool step failure = %+v, want the same correlated internal_error", toolStep.Failure)
+	}
+}
+
+func TestInterleavedToolArgumentsAssembled(t *testing.T) {
+	mem := memory.New()
+	executor := newScriptedExecutor(func(call domain.ToolCall) (string, error) {
+		if call.ID == "call-A" {
+			return "result-A", nil
+		}
+		return "result-B", nil
+	})
+	registry := newScriptedRegistry()
+	registry.add("calculator", calculatorDef(), executor)
+	// Interleaved fragments: start A, fragment A, start B,
+	// fragment B, fragment A again, fragment B again. The second
+	// write to A's arguments happens after the per-call builders
+	// slice grew for B: a builder copied by value would panic
+	// here ("strings: illegal use of non-zero Builder copied by
+	// value"), crashing the Run goroutine.
+	kernel := mustKernel(t,
+		newScriptedModel(
+			[]scriptStep{
+				scriptCallStart("call-A", "calculator"),
+				scriptArgsDelta("call-A", `{"a":2,`),
+				scriptCallStart("call-B", "calculator"),
+				scriptArgsDelta("call-B", `{"a":3,`),
+				scriptArgsDelta("call-A", `"b":2}`),
+				scriptArgsDelta("call-B", `"b":4}`),
+				scriptCompleted(model.FinishReasonToolCalls, nil),
+			},
+			scriptStopResponse("done", nil),
+		),
+		registry, mem)
+
+	handle := mustStart(t, kernel, testRequest(testAgent("calculator"), "add"))
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusCompleted {
+		t.Fatalf("Run status = %v, want completed", result.Status)
+	}
+	// Both calls executed in first-announcement order, each with
+	// its own fully assembled arguments.
+	calls := executor.Calls()
+	if len(calls) != 2 || calls[0].ID != "call-A" || calls[1].ID != "call-B" {
+		t.Fatalf("executor calls = %+v, want call-A then call-B", calls)
+	}
+	if calls[0].Arguments != `{"a":2,"b":2}` || calls[1].Arguments != `{"a":3,"b":4}` {
+		t.Errorf("executor arguments = %q, %q, want the fully assembled JSON for each call", calls[0].Arguments, calls[1].Arguments)
+	}
+	// Each result is correlated to its own call.
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	var toolResults []string
+	for _, msg := range snap.Transcript {
+		if msg.Role == domain.MessageRoleTool && msg.ToolResult != nil {
+			toolResults = append(toolResults, msg.ToolResult.CallID+":"+msg.ToolResult.Text)
+		}
+	}
+	if len(toolResults) != 2 || toolResults[0] != "call-A:result-A" || toolResults[1] != "call-B:result-B" {
+		t.Errorf("tool results = %v, want [call-A:result-A call-B:result-B]", toolResults)
 	}
 }

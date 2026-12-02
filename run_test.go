@@ -145,14 +145,21 @@ func TestWaitCalledTwiceAndCancelledWait(t *testing.T) {
 func TestCancelBeforeStart(t *testing.T) {
 	mem := memory.New()
 	fake := newScriptedModel(scriptStopResponse("done", nil))
-	kernel := mustKernel(t, fake, newScriptedRegistry(), mem)
+	// The parent is cancelled by the BeginRun decorator, after the
+	// reservation succeeds but before the Run goroutine starts:
+	// the Run must end Cancelled from Created, never entering
+	// Running and never invoking the model. The cancellation
+	// happens before the goroutine is launched, so no race with
+	// it exists; the gated active-run cancellation case stays in
+	// TestCancelFirstAcceptedOnly.
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	cancelling := &cancelOnBeginRunStore{Store: mem, cancel: cancelParent}
+	kernel := mustKernel(t, fake, newScriptedRegistry(), cancelling)
 
-	handle := mustStart(t, kernel, testRequest(testAgent(), "hi"))
-	// Cancel immediately: whether the goroutine already committed
-	// Running or not, the Run must end Cancelled without invoking
-	// the model.
-	if !handle.Cancel() {
-		t.Fatal("first Cancel should be accepted")
+	handle, err := kernel.Start(parent, testRequest(testAgent(), "hi"))
+	if err != nil {
+		t.Fatalf("Start should not fail: %v", err)
 	}
 	result := waitResult(t, handle)
 	if result.Status != domain.RunStatusCancelled {
@@ -164,15 +171,27 @@ func TestCancelBeforeStart(t *testing.T) {
 	if fake.StreamCalls() != 0 {
 		t.Errorf("model Stream calls = %d, want 0 (no external invocation)", fake.StreamCalls())
 	}
-	events, _ := drainEvents(t, handle)
-	types := eventTypes(events)
-	if len(types) == 0 || types[len(types)-1] != event.EventRunCancelled {
-		t.Errorf("event types = %v, want the terminal event to be run.cancelled", types)
+	snap, err := kernel.GetRun(context.Background(), handle.Ref())
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
 	}
-	for _, typ := range types {
-		if typ != event.EventRunStarted && typ != event.EventRunCancelled {
-			t.Errorf("unexpected event %v before cancellation resolved", typ)
-		}
+	if snap.Status != domain.RunStatusCancelled {
+		t.Errorf("GetRun status = %v, want cancelled", snap.Status)
+	}
+	if len(snap.Steps) != 0 {
+		t.Errorf("GetRun steps = %+v, want none (the Run never entered Running)", snap.Steps)
+	}
+	events, err := drainEvents(t, handle)
+	if err != nil {
+		t.Fatalf("drainEvents = %v", err)
+	}
+	if got := eventTypes(events); len(got) != 1 || got[0] != event.EventRunCancelled {
+		t.Errorf("event types = %v, want [run.cancelled] only (no run.started: the Run never started)", got)
+	}
+	// A retry works: the reservation was released.
+	next := mustStart(t, kernel, testRequest(testAgent(), "retry"))
+	if result := waitResult(t, next); result.Status != domain.RunStatusCompleted {
+		t.Errorf("retry Run status = %v, want completed (the reservation was released)", result.Status)
 	}
 }
 

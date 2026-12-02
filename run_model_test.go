@@ -795,3 +795,86 @@ func TestCancellationDuringActiveStepCarriesCorrelation(t *testing.T) {
 		t.Errorf("model step failure = %+v, want Ref %v and StepID %q", step.Failure, handle.Ref(), step.ID)
 	}
 }
+
+// countingStream counts Next and Close calls; its Next returns a
+// completed stop response if ever called.
+type countingStream struct {
+	mu         sync.Mutex
+	nextCalls  int
+	closeCalls int
+}
+
+// Next implements model.Stream.
+func (s *countingStream) Next(ctx context.Context) (model.Event, error) {
+	s.mu.Lock()
+	s.nextCalls++
+	s.mu.Unlock()
+	return model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop}, nil
+}
+
+// Close implements model.Stream.
+func (s *countingStream) Close() error {
+	s.mu.Lock()
+	s.closeCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+// NextCalls returns the number of Next calls received.
+func (s *countingStream) NextCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextCalls
+}
+
+// CloseCalls returns the number of Close calls received.
+func (s *countingStream) CloseCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeCalls
+}
+
+// gatedStreamModel waits for its invocation context to end before
+// returning a stream: the Stream call itself outlives the invocation
+// timeout.
+type gatedStreamModel struct {
+	stream *countingStream
+}
+
+// Stream implements model.Model.
+func (m *gatedStreamModel) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
+	<-ctx.Done()
+	return m.stream, nil
+}
+
+func TestStreamAfterInvocationTimeoutIsNeverRead(t *testing.T) {
+	mem := memory.New()
+	stream := &countingStream{}
+	kernel := mustKernel(t, &gatedStreamModel{stream: stream}, newScriptedRegistry(), mem)
+
+	// The invocation timeout fires while Stream is still waiting;
+	// Stream then returns a stream. The engine must not call Next
+	// on it: the context is already observably ended.
+	req := testRequest(testAgent(), "hi")
+	req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 30 * time.Second, InvocationTimeout: 50 * time.Millisecond}
+	handle := mustStart(t, kernel, req)
+	result := waitResult(t, handle)
+	if result.Status != domain.RunStatusFailed || result.Failure == nil || result.Failure.Code != domain.ErrorModel {
+		t.Fatalf("Run result = %+v, want failed with model_error", result)
+	}
+	if result.Failure.Message != "model invocation timed out" {
+		t.Errorf("Run failure message = %q, want the timeout reason", result.Failure.Message)
+	}
+	if stream.NextCalls() != 0 {
+		t.Errorf("stream Next calls = %d, want 0 (no read after the invocation context ended)", stream.NextCalls())
+	}
+	if stream.CloseCalls() != 1 {
+		t.Errorf("stream Close calls = %d, want 1 (the acquired stream is still closed)", stream.CloseCalls())
+	}
+	if result.Usage.ModelInvocations != 1 {
+		t.Errorf("ModelInvocations = %d, want 1 (the attempt counts)", result.Usage.ModelInvocations)
+	}
+	if result.Final != nil {
+		t.Errorf("final message = %+v, want nil (nothing was consumed)", result.Final)
+	}
+}

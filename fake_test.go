@@ -395,6 +395,25 @@ func (r *scriptedRegistry) Resolve(name string) (domain.ToolDefinition, tool.Exe
 	return def, entry.executor, true
 }
 
+// cancelOnBeginRunStore decorates a store.Store: after a successful
+// BeginRun it cancels cancel. The Run goroutine therefore observes
+// the cancellation before it can enter Running: this is the
+// deterministic admission boundary for cancellation-before-start
+// tests, replacing a racy immediate Cancel after Start.
+type cancelOnBeginRunStore struct {
+	store.Store
+	cancel context.CancelFunc
+}
+
+// BeginRun implements store.Store.
+func (s *cancelOnBeginRunStore) BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error) {
+	session, admitted, err := s.Store.BeginRun(ctx, initial)
+	if err == nil {
+		s.cancel()
+	}
+	return session, admitted, err
+}
+
 // failingStore decorates a store.Store and fails selected operations
 // with a plain error, so tests can exercise the engine's storage
 // failure paths. A plain error (not a *domain.RunError) also proves
