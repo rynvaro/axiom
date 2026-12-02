@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 428" width="760" height="428" role="img" aria-labelledby="title desc">
+  <title id="title">Axiom public API usage</title>
+  <desc id="desc">The host injects a model, tool registry and store into a Kernel. Start returns a RunHandle with independent Events, Cancel and Wait operations. GetRun inspects the committed snapshot through the Kernel.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#8293A6"/></marker>
+  </defs>
+  <rect x="1" y="1" width="758" height="426" rx="20" fill="#F7FAFC" stroke="#D3DDE5"/>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <text x="26" y="30" font-size="12" font-weight="700" fill="#168A80" letter-spacing="1.5">AXIOM / USAGE</text>
+    <text x="26" y="57" font-size="24" font-weight="650" fill="#172B3A">Compose. Start. Consume.</text>
+    <g fill="#FFFFFF" stroke="#A7B4C3" stroke-width="1.5">
+      <rect x="26" y="77" width="220" height="58" rx="9"/>
+      <rect x="270" y="77" width="220" height="58" rx="9"/>
+      <rect x="514" y="77" width="220" height="58" rx="9"/>
+    </g>
+    <g text-anchor="middle" fill="#24364A" font-size="17" font-weight="600">
+      <text x="136" y="100">Model</text>
+      <text x="380" y="100">Registry</text>
+      <text x="624" y="100">Store</text>
+    </g>
+    <g text-anchor="middle" font-size="13" fill="#54677C">
+      <text x="136" y="120">model.Model</text>
+      <text x="380" y="120">tool.Registry</text>
+      <text x="624" y="120">store.Store</text>
+    </g>
+    <g fill="none" stroke="#8293A6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M136 135V151H380M624 135V151H380"/>
+      <path d="M380 135V167" marker-end="url(#arrow)"/>
+      <path d="M380 219V244" marker-end="url(#arrow)"/>
+      <path d="M500 193H529" marker-end="url(#arrow)" stroke-dasharray="4 4"/>
+      <path d="M380 294V314H136V338" marker-end="url(#arrow)"/>
+      <path d="M380 294V338" marker-end="url(#arrow)"/>
+      <path d="M380 314H624V338" marker-end="url(#arrow)"/>
+    </g>
+    <rect x="260" y="169" width="240" height="50" rx="9" fill="#EAF1FA" stroke="#7395C2" stroke-width="1.6"/>
+    <text x="380" y="190" text-anchor="middle" font-size="17" font-weight="650" fill="#24364A">Kernel</text>
+    <text x="380" y="208" text-anchor="middle" font-size="13" fill="#54677C">axiom.NewKernel(...)</text>
+    <rect x="531" y="169" width="203" height="50" rx="9" fill="#FFFFFF" stroke="#A7B4C3" stroke-dasharray="4 3"/>
+    <text x="632.5" y="190" text-anchor="middle" font-size="14" font-weight="600" fill="#24364A">kernel.GetRun(...)</text>
+    <text x="632.5" y="207" text-anchor="middle" font-size="12" fill="#54677C">Committed snapshot</text>
+    <text x="392" y="237" font-size="12" font-weight="500" fill="#54677C">Start(ctx, request)</text>
+    <rect x="260" y="246" width="240" height="48" rx="9" fill="#E7F5F2" stroke="#168A80" stroke-width="1.6"/>
+    <text x="380" y="267" text-anchor="middle" font-size="17" font-weight="650" fill="#174B48">RunHandle</text>
+    <text x="380" y="283" text-anchor="middle" font-size="12" fill="#40726D">One admitted Run</text>
+    <g fill="#FFFFFF" stroke="#80B4AD" stroke-width="1.5">
+      <rect x="26" y="340" width="220" height="58" rx="9"/>
+      <rect x="270" y="340" width="220" height="58" rx="9"/>
+      <rect x="514" y="340" width="220" height="58" rx="9"/>
+    </g>
+    <g text-anchor="middle" font-size="16" font-weight="650" fill="#174B48">
+      <text x="136" y="363">Events()</text>
+      <text x="380" y="363">Cancel()</text>
+      <text x="624" y="363">Wait(ctx)</text>
+    </g>
+    <g text-anchor="middle" font-size="13" fill="#54677C">
+      <text x="136" y="383">Live execution events</text>
+      <text x="380" y="383">Cancellation request</text>
+      <text x="624" y="383">Terminal result</text>
+    </g>
+  </g>
+</svg>
