@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 
@@ -31,32 +30,34 @@ func drainFakeStream(ctx context.Context, s model.Stream) ([]model.Event, error)
 }
 
 // waitForGate fails the test unless the stream reaches the gate
-// within the deadline. No sleep-based ordering: the test proceeds
-// only after observing the gate entry.
+// within the deadline. The gate already supplies a channel
+// notification, so this is a single select, not a poll.
 func waitForGate(t *testing.T, gate *fakeGate) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case <-gate.Entered():
-			return
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the stream never reached the gate")
-		}
-		runtime.Gosched()
+	select {
+	case <-gate.Entered():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream never reached the gate")
 	}
 }
 
 // fakeRequest builds a request with messages, a tool definition, and
 // two failure notices, for ownership and notice-preservation tests.
+// The messages are ordered as the Engine assembles them: the
+// synthesized system message first, then the published history, then
+// the staged transcript. The published history carries the retained
+// message m0 of the failed run-0, which the first notice anchors
+// to; the anchor is only valid because that message exists here.
+// The staged transcript ends with a correlated failed tool result:
+// empty Text, a tool_error Failure whose Ref is this Run and whose
+// CallID matches the assistant message's tool call.
 func fakeRequest() model.Request {
 	return model.Request{
 		Ref:      domain.RunRef{SessionID: "sess-1", RunID: "run-1"},
 		ModelRef: "fake-model",
 		Messages: []domain.Message{
 			{ID: "m1", RunID: "run-1", Role: domain.MessageRoleSystem, Text: "You are helpful."},
+			{ID: "m0", RunID: "run-0", Role: domain.MessageRoleUser, Text: "Earlier question."},
 			{ID: "m2", RunID: "run-1", Role: domain.MessageRoleUser, Text: "What is 2+2?"},
 			{
 				ID: "m3", RunID: "run-1", Role: domain.MessageRoleAssistant,
@@ -66,7 +67,14 @@ func fakeRequest() model.Request {
 			{
 				ID: "m4", RunID: "run-1", Role: domain.MessageRoleTool,
 				ModelStepID: "step-1",
-				ToolResult:  &domain.ToolResult{ModelStepID: "step-1", CallID: "c1", Text: "4"},
+				ToolResult: &domain.ToolResult{
+					ModelStepID: "step-1", CallID: "c1", Text: "",
+					Failure: &domain.RunError{
+						Code: domain.ErrorTool, Message: "calculator exploded",
+						Ref:    domain.RunRef{SessionID: "sess-1", RunID: "run-1"},
+						StepID: "step-1", ToolCallID: "c1",
+					},
+				},
 			},
 		},
 		Tools: []domain.ToolDefinition{
@@ -97,7 +105,8 @@ func TestFakeModelTextDeltaBeforeCompleted(t *testing.T) {
 		fakeEventStep(model.Event{Kind: model.ModelEventTextDelta, TextDelta: "lo"}),
 		fakeEventStep(model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop}),
 	})
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	stream, err := fake.Stream(ctx, fakeRequest())
 	if err != nil {
 		t.Fatalf("Stream should not fail: %v", err)
@@ -108,7 +117,9 @@ func TestFakeModelTextDeltaBeforeCompleted(t *testing.T) {
 	// the gate: the terminal completed event has not been emitted
 	// yet, so delivery is genuinely incremental. The second Next
 	// runs in a goroutine because it blocks at the gate until the
-	// test releases it.
+	// test releases it. The context is cancellable and the receive
+	// is bounded, so a failed gate assertion always cleans up the
+	// parked read instead of hanging the test.
 	ev, err := stream.Next(ctx)
 	if err != nil {
 		t.Fatalf("first Next should not fail: %v", err)
@@ -127,7 +138,12 @@ func TestFakeModelTextDeltaBeforeCompleted(t *testing.T) {
 	}()
 	waitForGate(t, gate)
 	gate.Release()
-	res := <-second
+	var res nextResult
+	select {
+	case res = <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Next did not return after the gate release")
+	}
 	if res.err != nil {
 		t.Fatalf("second Next should not fail: %v", res.err)
 	}
@@ -437,6 +453,9 @@ func TestFakeModelNextRespectsContext(t *testing.T) {
 		}
 		defer stream.Close()
 		ctx, cancel := context.WithCancel(context.Background())
+		// Cancel is deferred before waitForGate, so a failed gate
+		// assertion still cleans up the parked read.
+		defer cancel()
 		done := make(chan error, 1)
 		go func() {
 			_, err := stream.Next(ctx)
@@ -503,7 +522,7 @@ func TestFakeModelCloseIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestFakeModelCloseIsNonblockingWhileParked(t *testing.T) {
+func TestFakeModelCloseWakesParkedNext(t *testing.T) {
 	gate := newFakeGate()
 	fake := newFakeModel([]fakeStep{
 		fakeGateStep(gate),
@@ -514,6 +533,8 @@ func TestFakeModelCloseIsNonblockingWhileParked(t *testing.T) {
 		t.Fatalf("Stream should not fail: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel is deferred before waitForGate, so a failed gate
+	// assertion still cleans up the parked read.
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -521,8 +542,11 @@ func TestFakeModelCloseIsNonblockingWhileParked(t *testing.T) {
 		done <- err
 	}()
 	waitForGate(t, gate)
-	// Close must return immediately even though a Next is parked at
-	// the gate; it does not unblock that Next.
+	// Close returns promptly even though a Next is parked at the
+	// gate, and it wakes that Next: the parked read ends with
+	// io.EOF. Waking on Close is a fake-specific choice, not a
+	// public model.Stream invariant; it gives every parked read a
+	// deterministic cleanup path.
 	closed := make(chan error, 1)
 	go func() { closed <- stream.Close() }()
 	select {
@@ -534,27 +558,35 @@ func TestFakeModelCloseIsNonblockingWhileParked(t *testing.T) {
 		t.Fatal("Close blocked on a parked Next")
 	}
 	select {
-	case <-done:
-		t.Fatal("Close unblocked the parked Next; cancellation is the Next context's job")
-	default:
-	}
-	cancel()
-	select {
 	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("parked Next error = %v, want context.Canceled", err)
+		if !errors.Is(err, io.EOF) {
+			t.Errorf("parked Next error = %v, want io.EOF", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled Next did not return")
+		t.Fatal("Close did not wake the parked Next")
+	}
+	// Close is idempotent, and no further semantic event is
+	// delivered after closure: the scripted completed event after
+	// the gate is never emitted.
+	if err := stream.Close(); err != nil {
+		t.Fatalf("second Close should not fail: %v", err)
+	}
+	if _, err := stream.Next(ctx); !errors.Is(err, io.EOF) {
+		t.Errorf("Next after Close = %v, want io.EOF", err)
 	}
 }
 
 func TestFakeModelEventOwnership(t *testing.T) {
-	usage := &domain.Usage{InputTokens: int64ptr(10), OutputTokens: int64ptr(20)}
+	usage := &domain.Usage{InputTokens: int64ptr(10), OutputTokens: int64ptr(20), TotalTokens: int64ptr(30)}
 	fake := newFakeModel([]fakeStep{
 		fakeEventStep(model.Event{Kind: model.ModelEventTextDelta, TextDelta: "Hel"}),
 		fakeEventStep(model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop, Usage: usage}),
 	})
+	// The fake takes an owned copy of the script at construction:
+	// mutating the caller's Usage afterwards must not affect it.
+	*usage.InputTokens = 555
+	*usage.OutputTokens = 555
+	*usage.TotalTokens = 555
 	ctx := context.Background()
 	first, err := fake.Stream(ctx, fakeRequest())
 	if err != nil {
@@ -580,6 +612,7 @@ func TestFakeModelEventOwnership(t *testing.T) {
 	}
 	*ev.Usage.InputTokens = 999
 	*ev.Usage.OutputTokens = 999
+	*ev.Usage.TotalTokens = 999
 
 	ev, err = second.Next(ctx)
 	if err != nil {
@@ -592,11 +625,14 @@ func TestFakeModelEventOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second stream Next should not fail: %v", err)
 	}
-	if ev.Usage == nil || *ev.Usage.InputTokens != 10 || *ev.Usage.OutputTokens != 20 {
-		t.Errorf("second stream Usage = %+v, want input 10 output 20", ev.Usage)
+	if ev.Usage == nil || *ev.Usage.InputTokens != 10 || *ev.Usage.OutputTokens != 20 ||
+		*ev.Usage.TotalTokens != 30 {
+		t.Errorf("second stream Usage = %+v, want input 10 output 20 total 30", ev.Usage)
 	}
-	// The scripted Usage the test passed in was never aliased either.
-	if *usage.InputTokens != 10 || *usage.OutputTokens != 20 {
+	// The scripted Usage still holds the values the test wrote
+	// after construction (555), not the 999 written into a returned
+	// event: the fake never aliases the caller's Usage.
+	if *usage.InputTokens != 555 || *usage.OutputTokens != 555 || *usage.TotalTokens != 555 {
 		t.Errorf("scripted Usage was mutated: %+v", usage)
 	}
 }
@@ -614,9 +650,13 @@ func TestFakeModelRequestOwnership(t *testing.T) {
 	defer stream.Close()
 
 	// Mutating the caller's request after Stream must not affect the
-	// fake's recorded copy: messages, schema bytes, and notice
+	// fake's recorded copy: messages, nested tool calls and results
+	// (including the nested Failure), schema bytes, and notice
 	// errors are all independently owned.
-	request.Messages[1].Text = "corrupted"
+	request.Messages[2].Text = "corrupted"
+	request.Messages[3].ToolCalls[0].Arguments = "corrupted"
+	request.Messages[4].ToolResult.Text = "corrupted"
+	request.Messages[4].ToolResult.Failure.Message = "corrupted"
 	request.Tools[0].InputSchema[0] = 'X'
 	request.FailureNotices[0].Failure.Message = "corrupted"
 	request.FailureNotices[0].AfterMessageID = "corrupted"
@@ -625,8 +665,16 @@ func TestFakeModelRequestOwnership(t *testing.T) {
 	if len(recorded) != 1 {
 		t.Fatalf("recorded %d requests, want 1", len(recorded))
 	}
-	if recorded[0].Messages[1].Text != "What is 2+2?" {
-		t.Errorf("recorded message text = %q, want the original", recorded[0].Messages[1].Text)
+	if recorded[0].Messages[2].Text != "What is 2+2?" {
+		t.Errorf("recorded message text = %q, want the original", recorded[0].Messages[2].Text)
+	}
+	if recorded[0].Messages[3].ToolCalls[0].Arguments != `{"a": 2}` {
+		t.Errorf("recorded tool arguments = %q, want the original", recorded[0].Messages[3].ToolCalls[0].Arguments)
+	}
+	if recorded[0].Messages[4].ToolResult.Text != "" ||
+		recorded[0].Messages[4].ToolResult.Failure.Message != "calculator exploded" {
+		t.Errorf("recorded tool result = %+v, want the original failed result",
+			recorded[0].Messages[4].ToolResult)
 	}
 	if string(recorded[0].Tools[0].InputSchema) != `{"type":"object"}` {
 		t.Errorf("recorded schema = %q, want the original", recorded[0].Tools[0].InputSchema)
@@ -637,9 +685,13 @@ func TestFakeModelRequestOwnership(t *testing.T) {
 	}
 	// Mutating a copy returned by Requests must not affect the
 	// fake's internal record either.
-	recorded[0].Messages[1].Text = "corrupted again"
+	recorded[0].Messages[2].Text = "corrupted again"
+	recorded[0].Messages[3].ToolCalls[0].Arguments = "corrupted again"
+	recorded[0].Messages[4].ToolResult.Failure.Message = "corrupted again"
 	recorded[0].Tools[0].InputSchema[0] = 'Y'
-	if again := fake.Requests(); again[0].Messages[1].Text != "What is 2+2?" ||
+	if again := fake.Requests(); again[0].Messages[2].Text != "What is 2+2?" ||
+		again[0].Messages[3].ToolCalls[0].Arguments != `{"a": 2}` ||
+		again[0].Messages[4].ToolResult.Failure.Message != "calculator exploded" ||
 		string(again[0].Tools[0].InputSchema) != `{"type":"object"}` {
 		t.Errorf("Requests copy is aliased to the fake's record: %+v", again[0])
 	}
@@ -716,6 +768,17 @@ func TestFakeModelFailureNoticesPreserved(t *testing.T) {
 	notices := recorded[0].FailureNotices
 	if len(notices) != 2 {
 		t.Fatalf("recorded %d notices, want 2", len(notices))
+	}
+	// The first notice's anchor is valid: the retained message m0
+	// of run-0 exists in the request's published history.
+	found := false
+	for _, msg := range recorded[0].Messages {
+		if msg.ID == "m0" && msg.RunID == "run-0" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no run-0 message m0 in the request, but the first notice anchors there")
 	}
 	// Typed notices and their order survive the request boundary:
 	// the first is the failed Run's notice anchored after m0, the

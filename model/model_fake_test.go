@@ -56,17 +56,12 @@ func (g *fakeGate) Release() {
 	g.releaseOnce.Do(func() { close(g.release) })
 }
 
-// wait blocks until the gate is released or ctx ends. It reports
-// arrival first, so a test can observe that the stream is parked
-// here before releasing it.
-func (g *fakeGate) wait(ctx context.Context) error {
+// arrive signals that a stream has reached the gate. It is
+// separate from the wait itself: the stream selects on the gate
+// release, its Next context, and its own close signal together in
+// Next, so Close can wake a parked gate wait.
+func (g *fakeGate) arrive() {
 	g.enterOnce.Do(func() { close(g.entered) })
-	select {
-	case <-g.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 type fakeStepKind int
@@ -120,9 +115,20 @@ type fakeModel struct {
 }
 
 // newFakeModel returns a model that replays script on every Stream
-// call.
+// call. It takes an owned copy of the script at construction: the
+// scripted events are deep copied, so mutating the caller's script
+// afterwards never affects the fake. Gates are the intentional
+// exception: they are shared controls, and the test holds them to
+// pause and release the stream.
 func newFakeModel(script []fakeStep) *fakeModel {
-	return &fakeModel{script: script}
+	owned := make([]fakeStep, len(script))
+	for i, step := range script {
+		owned[i] = step
+		if step.kind == fakeStepEvent {
+			owned[i].event = copyFakeEvent(step.event)
+		}
+	}
+	return &fakeModel{script: owned}
 }
 
 // newFailingFakeModel returns a model whose Stream always fails with
@@ -149,7 +155,7 @@ func (m *fakeModel) Stream(ctx context.Context, request model.Request) (model.St
 	m.mu.Unlock()
 	script := make([]fakeStep, len(m.script))
 	copy(script, m.script)
-	return &fakeStream{script: script}, nil
+	return &fakeStream{script: script, closeCh: make(chan struct{})}, nil
 }
 
 // Requests returns deep copies of the requests this fake received, in
@@ -175,9 +181,18 @@ func (m *fakeModel) Requests() []model.Request {
 // the script has further steps: the adapter must not emit further
 // semantic events after completed. A cancelled gate wait consumes
 // the gate step; the next Next call continues at the following step.
-// Next is not safe for concurrent use; the Engine consumes serially.
+// Close wakes a Next parked at a gate with io.EOF: that is a
+// fake-specific choice, not a public model.Stream invariant, made so
+// a parked read always has a deterministic cleanup path. Next is not
+// safe for concurrent use; the Engine consumes serially.
 type fakeStream struct {
 	script []fakeStep
+
+	// closeCh is closed by Close. It is a private close signal: a
+	// Next parked at a gate selects on it alongside the gate
+	// release and its context.
+	closeCh   chan struct{}
+	closeOnce sync.Once
 
 	mu     sync.Mutex
 	pos    int
@@ -216,12 +231,21 @@ func (s *fakeStream) Next(ctx context.Context) (model.Event, error) {
 		s.mu.Unlock()
 		return model.Event{}, step.err
 	case fakeStepGate:
-		if err := step.gate.wait(ctx); err != nil {
-			return model.Event{}, err
+		// The gate wait watches three things at once: the test
+		// releasing the gate, the Next context ending, and the
+		// stream being closed. Close wakes a parked wait with
+		// io.EOF; a cancelled wait returns the context error.
+		step.gate.arrive()
+		select {
+		case <-step.gate.release:
+		case <-ctx.Done():
+			return model.Event{}, ctx.Err()
+		case <-s.closeCh:
+			return model.Event{}, io.EOF
 		}
 		// The gate is passed: continue at the following step. A
-		// cancelled wait is not retried; the Engine stops consuming
-		// on a context error anyway.
+		// cancelled or closed wait is not retried; the Engine stops
+		// consuming on a context error or EOF anyway.
 		return s.Next(ctx)
 	default:
 		// A zero step is a test-authoring bug, not a scripted
@@ -231,9 +255,11 @@ func (s *fakeStream) Next(ctx context.Context) (model.Event, error) {
 }
 
 // Close implements model.Stream. It is idempotent, returns nil, and
-// never blocks on a Next parked at a gate: cancellation of a parked
-// Next is the Next context's job. After Close, Next returns io.EOF.
+// never blocks on a Next parked at a gate: closing wakes a parked
+// gate wait, and that Next returns io.EOF with no event. After
+// Close, Next returns io.EOF.
 func (s *fakeStream) Close() error {
+	s.closeOnce.Do(func() { close(s.closeCh) })
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
