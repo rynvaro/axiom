@@ -3,6 +3,7 @@ package event_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -38,6 +39,74 @@ func completedEvent(sequence uint64) event.Event {
 		Status: domain.RunStatusCompleted,
 	}
 	return ev
+}
+
+// testWaitBound is the failure bound for waits that must complete
+// promptly. It is not a timing assumption: a correct wakeup arrives
+// immediately, and the bound only keeps a wakeup regression from
+// hanging the suite until the global test timeout.
+const testWaitBound = 10 * time.Second
+
+// waitSignallingContext wraps a context and closes waiting when
+// Done is first evaluated. Next evaluates Done only when it reaches
+// the wait select, so the signal proves the consumer under test is
+// actually waiting rather than still on the fast path. Err is
+// inherited from the wrapped context, so Done is the only method
+// that signals.
+type waitSignallingContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func newWaitSignallingContext(ctx context.Context) *waitSignallingContext {
+	return &waitSignallingContext{Context: ctx, waiting: make(chan struct{})}
+}
+
+func (c *waitSignallingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+// waitForWaiting fails the test unless the consumer under test has
+// reached the wait select within the bound.
+func waitForWaiting(t *testing.T, ctx *waitSignallingContext) {
+	t.Helper()
+	select {
+	case <-ctx.waiting:
+	case <-time.After(testWaitBound):
+		t.Fatalf("Next did not reach the wait select within %v", testWaitBound)
+	}
+}
+
+// receiveErrWithin fails the test unless ch delivers within the
+// bound, and returns the delivered error.
+func receiveErrWithin(t *testing.T, what string, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(testWaitBound):
+		t.Fatalf("%s did not return within %v", what, testWaitBound)
+		return nil // unreachable
+	}
+}
+
+// mustCompleteWithin runs f in a goroutine and fails the test unless
+// it finishes within the bound. f reports failures by returning an
+// error; it must not call the testing methods from the goroutine.
+func mustCompleteWithin(t *testing.T, what string, f func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(testWaitBound):
+		t.Fatalf("%s did not complete within %v", what, testWaitBound)
+	}
 }
 
 func TestRunStreamDeliversInProducerOrder(t *testing.T) {
@@ -124,16 +193,21 @@ func TestRunStreamBufferBoundaryAndOverflow(t *testing.T) {
 func TestRunStreamOverflowDoesNotBlockProducer(t *testing.T) {
 	// A slow or absent consumer never blocks the producer: once
 	// the buffer is full, every further emission fails fast with
-	// the overflow error instead of waiting.
+	// the overflow error instead of waiting. The loop is bounded
+	// so that an Emit regression that blocks fails locally instead
+	// of hanging the suite.
 	stream := mustRunStream(t, 1)
 	if err := stream.Emit(runEvent(1, event.EventRunStarted)); err != nil {
 		t.Fatalf("Emit should not fail: %v", err)
 	}
-	for i := 2; i <= 100; i++ {
-		if err := stream.Emit(runEvent(uint64(i), event.EventMessageDelta)); !errors.Is(err, event.ErrEventOverflow) {
-			t.Fatalf("Emit %d = %v, want ErrEventOverflow", i, err)
+	mustCompleteWithin(t, "overflow emissions", func() error {
+		for i := 2; i <= 100; i++ {
+			if err := stream.Emit(runEvent(uint64(i), event.EventMessageDelta)); !errors.Is(err, event.ErrEventOverflow) {
+				return fmt.Errorf("Emit %d = %v, want ErrEventOverflow", i, err)
+			}
 		}
-	}
+		return nil
+	})
 }
 
 func TestRunStreamCloseBeforeExhaustion(t *testing.T) {
@@ -204,20 +278,58 @@ func TestRunStreamOverflowPreservedAfterClose(t *testing.T) {
 }
 
 func TestRunStreamWaitingConsumerWakesOnClose(t *testing.T) {
-	// A consumer blocked in Next wakes when the stream is closed,
-	// whether the close happens before or after it starts waiting:
-	// both orderings report the closed error.
+	// A consumer that is already waiting in Next wakes when the
+	// stream is closed. The test-only context proves the consumer
+	// reached the wait select before the close lands, so the test
+	// exercises the wakeup path rather than the already-closed
+	// fast path. The receive is bounded so a wakeup regression
+	// fails locally instead of hanging the suite.
 	stream := mustRunStream(t, 4)
+	defer stream.Close()
+	ctx := newWaitSignallingContext(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := stream.Next(context.Background())
+		_, err := stream.Next(ctx)
 		done <- err
 	}()
+	waitForWaiting(t, ctx)
 	if err := stream.Close(); err != nil {
 		t.Fatalf("Close should not fail: %v", err)
 	}
-	if err := <-done; !errors.Is(err, event.ErrEventStreamClosed) {
+	if err := receiveErrWithin(t, "waiting Next after close", done); !errors.Is(err, event.ErrEventStreamClosed) {
 		t.Errorf("waiting Next after close = %v, want ErrEventStreamClosed", err)
+	}
+}
+
+func TestRunStreamWaitingConsumerWakesOnEmit(t *testing.T) {
+	// A consumer that is already waiting in Next is woken by an
+	// emission: the event is delivered, and the stream stays live.
+	stream := mustRunStream(t, 4)
+	defer stream.Close()
+	ctx := newWaitSignallingContext(context.Background())
+	got := make(chan event.Event, 1)
+	errs := make(chan error, 1)
+	go func() {
+		ev, err := stream.Next(ctx)
+		if err != nil {
+			errs <- err
+			return
+		}
+		got <- ev
+	}()
+	waitForWaiting(t, ctx)
+	if err := stream.Emit(runEvent(1, event.EventRunStarted)); err != nil {
+		t.Fatalf("Emit should not fail: %v", err)
+	}
+	select {
+	case ev := <-got:
+		if ev.Sequence != 1 {
+			t.Errorf("event sequence = %d, want 1", ev.Sequence)
+		}
+	case err := <-errs:
+		t.Fatalf("waiting Next should return the event, got error: %v", err)
+	case <-time.After(testWaitBound):
+		t.Fatalf("waiting Next did not return the emitted event within %v", testWaitBound)
 	}
 }
 
@@ -245,16 +357,21 @@ func TestRunStreamCancelledReadDoesNotClose(t *testing.T) {
 		t.Errorf("event sequence = %d, want 1", got.Sequence)
 	}
 
-	// Cancelling while blocked in Next returns the context error,
-	// whether the cancel lands before or after the wait starts.
+	// Cancelling while blocked in Next returns the context error.
+	// The test-only context proves the consumer is actually
+	// waiting before the cancel lands, so the test exercises the
+	// wakeup path rather than the pre-cancelled fast path.
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waitingCtx := newWaitSignallingContext(ctx)
 	done := make(chan error, 1)
 	go func() {
-		_, err := stream.Next(ctx)
+		_, err := stream.Next(waitingCtx)
 		done <- err
 	}()
+	waitForWaiting(t, waitingCtx)
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	if err := receiveErrWithin(t, "cancelled waiting Next", done); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled waiting Next = %v, want context.Canceled", err)
 	}
 
@@ -394,6 +511,51 @@ func TestRunStreamEventsAreIndependentlyOwned(t *testing.T) {
 	}
 }
 
+func TestRunStreamEmptyToolCallsAreOwned(t *testing.T) {
+	// An empty but non-nil ToolCalls slice still shares its backing
+	// array: the stream must copy it whenever it is non-nil, so a
+	// producer append after Emit cannot be observed by the consumer
+	// through reslicing, and a consumer append cannot overwrite the
+	// producer's later append.
+	stream := mustRunStream(t, 4)
+	origMessage := &domain.Message{
+		ID:        "m1",
+		RunID:     "r1",
+		Role:      domain.MessageRoleAssistant,
+		Text:      "hello",
+		ToolCalls: make([]domain.ToolCall, 0, 1),
+	}
+	ev := runEvent(1, event.EventMessageCompleted)
+	ev.MessageID = "m1"
+	ev.Message = origMessage
+	if err := stream.Emit(ev); err != nil {
+		t.Fatalf("Emit should not fail: %v", err)
+	}
+	// The producer appends into the backing array after Emit.
+	origMessage.ToolCalls = append(origMessage.ToolCalls, domain.ToolCall{ID: "c1", Name: "calculator", Arguments: `{"a":1}`})
+	got, err := stream.Next(context.Background())
+	if err != nil {
+		t.Fatalf("Next should return the event: %v", err)
+	}
+	if got.Message == origMessage {
+		t.Error("delivered Message aliases the producer's Message")
+	}
+	if len(got.Message.ToolCalls) != 0 {
+		t.Errorf("delivered ToolCalls length = %d, want 0", len(got.Message.ToolCalls))
+	}
+	// The copy must have no accessible shared capacity: a nonzero
+	// capacity would mean it still aliases the producer's array.
+	if cap(got.Message.ToolCalls) != 0 {
+		t.Errorf("delivered ToolCalls capacity = %d, want 0 (no shared backing array)", cap(got.Message.ToolCalls))
+	}
+	// The consumer appending to its copy must not overwrite the
+	// producer's appended call.
+	got.Message.ToolCalls = append(got.Message.ToolCalls, domain.ToolCall{ID: "c2", Name: "other", Arguments: `{}`})
+	if len(origMessage.ToolCalls) != 1 || origMessage.ToolCalls[0].ID != "c1" {
+		t.Errorf("producer ToolCalls = %v, want the single appended call", origMessage.ToolCalls)
+	}
+}
+
 func TestRunStreamResultPayloadIsOwned(t *testing.T) {
 	// The run.completed Result payload is deep-copied too,
 	// including its Final message.
@@ -446,9 +608,13 @@ func TestRunStreamConcurrentProducerConsumer(t *testing.T) {
 	// One producer and one consumer run concurrently: every event
 	// is delivered exactly once, in producer order, followed by
 	// EOF. The capacity exceeds the total event count, so no
-	// overflow is possible regardless of scheduling.
+	// overflow is possible regardless of scheduling. The reads use
+	// a bounded context so a stalled producer fails the test
+	// locally instead of hanging the suite.
 	stream := mustRunStream(t, 32)
 	const count = 20
+	readCtx, cancel := context.WithTimeout(context.Background(), testWaitBound)
+	defer cancel()
 	var wg sync.WaitGroup
 	errs := make(chan error, count)
 	wg.Add(1)
@@ -468,7 +634,7 @@ func TestRunStreamConcurrentProducerConsumer(t *testing.T) {
 		}
 	}()
 	for want := uint64(1); want <= count; want++ {
-		got, err := stream.Next(context.Background())
+		got, err := stream.Next(readCtx)
 		if err != nil {
 			t.Fatalf("Next should return event %d: %v", want, err)
 		}
@@ -476,7 +642,7 @@ func TestRunStreamConcurrentProducerConsumer(t *testing.T) {
 			t.Fatalf("event sequence = %d, want %d", got.Sequence, want)
 		}
 	}
-	if _, err := stream.Next(context.Background()); !errors.Is(err, io.EOF) {
+	if _, err := stream.Next(readCtx); !errors.Is(err, io.EOF) {
 		t.Errorf("Next after the terminal event = %v, want io.EOF", err)
 	}
 	wg.Wait()

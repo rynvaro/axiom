@@ -34,6 +34,13 @@ import (
 // corrupt state, but they divide the event sequence between the
 // callers instead of forming one logical consumer.
 //
+// The single producer emits the terminal event
+// (run.completed/failed/cancelled) last. That is the precondition
+// for exhaustion: the stream treats delivery of a terminal event
+// as the end, and it does not validate event payloads or sequence
+// numbers — those are the Engine's responsibilities in #9. There
+// is no separate finish call.
+//
 // A RunStream must be created with NewRunStream.
 type RunStream struct {
 	mu sync.Mutex
@@ -211,7 +218,7 @@ func cloneEvent(ev Event) Event {
 		out.Usage = cloneUsage(ev.Usage)
 	}
 	if ev.Failure != nil {
-		out.Failure = cloneRunError(ev.Failure)
+		out.Failure = ev.Failure.Clone()
 	}
 	if ev.Result != nil {
 		out.Result = cloneRunResult(ev.Result)
@@ -219,17 +226,22 @@ func cloneEvent(ev Event) Event {
 	return out
 }
 
-// cloneMessage returns an independently owned deep copy of m.
+// cloneMessage returns an independently owned deep copy of m. The
+// tool calls are copied whenever the slice is non-nil, not only
+// when it is non-empty: an empty non-nil slice still shares its
+// backing array, and the producer appending to it after Emit (or
+// the consumer reslicing it after Next) would otherwise alias the
+// other side. This mirrors domain.Message's own clone.
 func cloneMessage(m *domain.Message) *domain.Message {
 	out := *m
-	if len(m.ToolCalls) > 0 {
-		out.ToolCalls = append([]domain.ToolCall(nil), m.ToolCalls...)
+	if m.ToolCalls != nil {
+		calls := make([]domain.ToolCall, len(m.ToolCalls))
+		copy(calls, m.ToolCalls)
+		out.ToolCalls = calls
 	}
 	if m.ToolResult != nil {
 		result := *m.ToolResult
-		if m.ToolResult.Failure != nil {
-			result.Failure = cloneRunError(m.ToolResult.Failure)
-		}
+		result.Failure = m.ToolResult.Failure.Clone()
 		out.ToolResult = &result
 	}
 	return &out
@@ -255,21 +267,16 @@ func cloneUsage(u *domain.Usage) *domain.Usage {
 	return &out
 }
 
-// cloneRunError returns an independently owned copy of e. RunError
-// carries only value fields, so a struct copy suffices.
-func cloneRunError(e *domain.RunError) *domain.RunError {
-	out := *e
-	return &out
-}
-
 // cloneRunResult returns an independently owned deep copy of r.
+// The failure is copied with domain.RunError.Clone, the existing
+// nil-safe copy for run errors, rather than a second local helper.
 func cloneRunResult(r *domain.RunResult) *domain.RunResult {
 	out := *r
 	if r.Final != nil {
 		out.Final = cloneMessage(r.Final)
 	}
 	if r.Failure != nil {
-		out.Failure = cloneRunError(r.Failure)
+		out.Failure = r.Failure.Clone()
 	}
 	return &out
 }
