@@ -8,7 +8,7 @@
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-> **Status:** Importable Go module with the core contracts defined in issue #4; no runnable kernel or stable API yet.
+> **Status:** Importable Go module with a runnable kernel (issue #9); no stable API yet.
 
 ## What is Axiom?
 
@@ -64,7 +64,7 @@ The kernel is implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/
 
 ### Layout
 
-The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope; `store.TerminalHistory` is the shared terminal-publication rule, and `store/memory` is the in-memory adapter), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason; deterministic scripted fake for tests in model_fake_test.go), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant, StaticRegistry, strict Draft 2020-12 subset validation with compile-once Prepare/PreparedValidator, backed by santhosh-tekuri/jsonschema/v6), `event` (the Run event stream: Stream/Event/Type, stream sentinels, bounded in-process RunStream), and the root `axiom` package (the RunHandle interface; the Kernel engine follows in issue #9). Adapters depend on these contracts; the kernel never imports adapter packages. Do not add speculative packages.
+The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope; `store.TerminalHistory` is the shared terminal-publication rule, and `store/memory` is the in-memory adapter), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason; deterministic scripted fake for tests in model_fake_test.go), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant, StaticRegistry, strict Draft 2020-12 subset validation with compile-once Prepare/PreparedValidator, backed by santhosh-tekuri/jsonschema/v6), `event` (the Run event stream: Stream/Event/Type, stream sentinels, bounded in-process RunStream), and the root `axiom` package (Kernel with Start and GetRun, the RunHandle interface, and the execution engine). Adapters depend on these contracts; the kernel never imports adapter packages. Do not add speculative packages.
 
 ### Local verification
 

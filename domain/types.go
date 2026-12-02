@@ -184,8 +184,8 @@ func (s RunStatus) IsTerminal() bool {
 type RunPhase string
 
 const (
-	// RunPhasePreparing is the phase that resolves configuration and
-	// reserves the Session.
+	// RunPhasePreparing is the phase that prepares the first model
+	// request.
 	RunPhasePreparing RunPhase = "preparing"
 	// RunPhaseCallingModel is the phase that streams a model response.
 	RunPhaseCallingModel RunPhase = "calling_model"
