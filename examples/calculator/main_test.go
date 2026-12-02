@@ -18,7 +18,9 @@ func TestReadCalculatorResult(t *testing.T) {
 		{name: "wrong call", change: func(m *domain.Message) { m.ToolResult.CallID = "other" }, wantErr: true},
 		{name: "wrong step", change: func(m *domain.Message) { m.ModelStepID = "other"; m.ToolResult.ModelStepID = "other" }, wantErr: true},
 		{name: "wrong run", change: func(m *domain.Message) { m.RunID = "other" }, wantErr: true},
-		{name: "failed result", change: func(m *domain.Message) { m.ToolResult.Failure = &domain.RunError{Code: domain.ErrorTool}; m.ToolResult.Text = "" }, wantErr: true},
+		{name: "failed result", change: func(m *domain.Message) {
+			m.ToolResult.Failure = &domain.RunError{Code: domain.ErrorTool}
+		}, wantErr: true},
 		{name: "missing result", omit: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
