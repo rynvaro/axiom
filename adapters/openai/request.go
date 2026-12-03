@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,6 +104,48 @@ func convertMessage(msg *domain.Message) (openai.ChatCompletionMessageParamUnion
 	}
 }
 
+// decodeSchema decodes a tool input schema losslessly. Numbers
+// decode as json.Number first, then convert to json.RawMessage, so
+// the exact literal the registry validated reaches the provider:
+// decoding straight into map[string]any would round numbers
+// through float64 (9007199254740993 becomes 9007199254740992),
+// and the SDK's parameter encoder quotes json.Number values as
+// strings, so only raw literals survive the wire encoding
+// unchanged.
+func decodeSchema(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var schema map[string]any
+	if err := dec.Decode(&schema); err != nil {
+		return nil, err
+	}
+	return losslessNumbers(schema).(map[string]any), nil
+}
+
+// losslessNumbers walks a decoded JSON value and replaces every
+// json.Number with the json.RawMessage of the same literal, so the
+// SDK encoder emits the number unchanged instead of rounding or
+// quoting it. Maps, slices, and all other values pass through
+// untouched.
+func losslessNumbers(v any) any {
+	switch t := v.(type) {
+	case json.Number:
+		return json.RawMessage(string(t))
+	case map[string]any:
+		for key, value := range t {
+			t[key] = losslessNumbers(value)
+		}
+		return t
+	case []any:
+		for i, value := range t {
+			t[i] = losslessNumbers(value)
+		}
+		return t
+	default:
+		return v
+	}
+}
+
 // convertTool maps one tool definition to a function tool. The input
 // schema is passed through as a JSON Schema object; an empty schema
 // is omitted, which defines a function with an empty parameter list.
@@ -117,8 +160,8 @@ func convertTool(def *domain.ToolDefinition) (openai.ChatCompletionToolUnionPara
 		fn.Description = param.NewOpt(def.Description)
 	}
 	if len(def.InputSchema) != 0 {
-		var schema map[string]any
-		if err := json.Unmarshal(def.InputSchema, &schema); err != nil {
+		schema, err := decodeSchema(def.InputSchema)
+		if err != nil {
 			return openai.ChatCompletionToolUnionParam{}, fmt.Errorf("openai: tool %q has an invalid input schema: %w", def.Name, err)
 		}
 		fn.Parameters = shared.FunctionParameters(schema)

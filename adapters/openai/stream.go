@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
 	openai "github.com/openai/openai-go/v3"
@@ -19,8 +20,28 @@ import (
 // maxToolCallArgumentsBytes bounds the arguments accumulated for one
 // tool call. It matches the engine's parameter limit, so no call the
 // engine could accept is affected, while a provider cannot make the
-// adapter hold unbounded argument text.
+// adapter hold unbounded argument text. Only the accumulated byte
+// count is retained: the adapter emits each fragment as an event
+// and the engine assembles the text, so the bytes themselves are
+// never stored here.
 const maxToolCallArgumentsBytes = 1 << 20
+
+// maxInputBytes bounds the total SSE bytes read in one invocation:
+// text, tool-call arguments, and framing together. The SDK decoder
+// bounds one SSE line (about 32 MiB), but a single SSE event may
+// span arbitrarily many lines and a stream may carry arbitrarily
+// many events, so the line bound alone cannot bound an invocation.
+// 16 MiB is far above any single response the profile supports
+// (at most maxToolCalls calls of at most 1 MiB of arguments each,
+// plus text), while a provider cannot make the adapter accumulate
+// unbounded input even with a finite wall-clock timeout.
+const maxInputBytes = 16 << 20
+
+// maxToolCalls bounds the number of tool calls announced in one
+// invocation. It bounds per-call state and the events one chunk can
+// enqueue, far above the handful of parallel calls a response
+// legitimately carries.
+const maxToolCalls = 64
 
 // stream is the private, pull-based event stream of one model
 // invocation. It owns the SDK decoder and the invocation's
@@ -39,15 +60,29 @@ const maxToolCallArgumentsBytes = 1 << 20
 // ordinary errors.
 //
 // Next is serial: the engine calls it from one goroutine. Close is
-// safe from any goroutine and unblocks a blocked Next by closing the
-// response body.
+// safe from any goroutine and unblocks a blocked Next by cancelling
+// the invocation context and closing the response body.
+//
+// Cancellation: the stream owns a per-invocation context derived
+// from the context passed to Stream. A Next context distinct from
+// it is bridged to invocation cancellation, so cancelling a Next
+// read aborts the provider request. A cancelled read is terminal:
+// the invocation ends and the stream never replays queued events.
 type stream struct {
 	mu sync.Mutex
 
 	decoder ssestream.Decoder
+	// ctx is the per-invocation context the stream owns, a child
+	// of the context passed to Stream.
+	ctx context.Context
+	// cancel aborts the invocation context. It is called by
+	// Close and by the Next-context bridge; it is idempotent.
+	cancel context.CancelFunc
 	// pending holds normalized events from the last decoded chunk
 	// that Next has not returned yet. A chunk may produce several
-	// events, so the queue is bounded by one chunk's events.
+	// events, so the queue is bounded by one chunk's events: at
+	// most one text and one refusal delta plus two events per
+	// tool-call fragment, over at most maxToolCalls calls.
 	pending []model.Event
 	// calls resolves wire tool-call indices to per-call state.
 	calls map[int64]*toolCallState
@@ -59,9 +94,12 @@ type stream struct {
 	finish model.FinishReason
 	// hasFinish reports whether a finish reason was observed.
 	hasFinish bool
-	// usage is the latest usage reported by the provider, nil when
-	// none was reported. The trailing usage frame, when present,
-	// arrives before [DONE] and wins.
+	// usage is the usage accumulated from reported usage frames,
+	// nil when none was reported. The trailing usage frame, when
+	// present, arrives before [DONE]. A later frame may only
+	// repeat identical values or add fields not yet reported; a
+	// conflicting value is a protocol error, so a prior frame is
+	// never silently replaced by a conflicting or partial report.
 	usage *domain.Usage
 	// done reports that the terminal marker was seen and the
 	// completed event was enqueued.
@@ -76,29 +114,69 @@ type stream struct {
 	failed error
 }
 
-// toolCallState accumulates one tool call's identity and argument
-// fragments across interleaved chunks.
+// toolCallState accumulates one tool call's identity and the byte
+// count of its argument fragments across interleaved chunks. The
+// argument text itself is emitted as events and assembled by the
+// engine, so only the count is kept here, to enforce the per-call
+// bound without retaining a duplicate copy.
 type toolCallState struct {
-	id   string
-	name string
-	args bytes.Buffer
+	id      string
+	name    string
+	argsLen int
 }
 
 // Compile-time assertion that stream implements the model port.
 var _ model.Stream = (*stream)(nil)
 
-// newStream builds a stream over a decoded provider response.
-func newStream(decoder ssestream.Decoder) *stream {
+// newStream builds a stream over a decoded provider response. ctx
+// is the per-invocation context the response body is bound to and
+// cancel aborts it; both are owned by the stream from here on.
+func newStream(ctx context.Context, cancel context.CancelFunc, decoder ssestream.Decoder) *stream {
 	return &stream{
+		ctx:     ctx,
+		cancel:  cancel,
 		decoder: decoder,
 		calls:   make(map[int64]*toolCallState),
 		callIDs: make(map[string]bool),
 	}
 }
 
+// limitedReader counts the bytes read from the provider body and
+// fails once the per-invocation input budget is exceeded. The
+// failure is reported to the decoder as errInputLimit, never as a
+// fabricated clean EOF.
+type limitedReader struct {
+	r io.Reader
+	n int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	if l.n >= maxInputBytes {
+		return 0, errInputLimit
+	}
+	if int64(len(p)) > maxInputBytes-l.n {
+		p = p[:maxInputBytes-l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	return n, err
+}
+
+// limitedBody is a response body that counts the bytes read through
+// it. Close delegates to the underlying body.
+type limitedBody struct {
+	reader *limitedReader
+	body   io.ReadCloser
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
+func (b *limitedBody) Close() error               { return b.body.Close() }
+
 // Next returns the next normalized model event, or an error. A
 // non-nil error means no usable event was returned. After the
-// completed event, Next returns io.EOF.
+// completed event, Next returns io.EOF. A cancelled Next read is
+// terminal: the error is sticky and no queued event is returned
+// afterwards.
 func (s *stream) Next(ctx context.Context) (model.Event, error) {
 	for {
 		s.mu.Lock()
@@ -114,10 +192,11 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 		if len(s.pending) > 0 {
 			// Check context before returning queued data: a
 			// queued event is not proof the invocation is
-			// still live.
+			// still live. A cancelled read ends the
+			// invocation, so the error is terminal.
 			if err := ctx.Err(); err != nil {
 				s.mu.Unlock()
-				return model.Event{}, err
+				return model.Event{}, s.fail(err)
 			}
 			ev := s.pending[0]
 			s.pending = s.pending[1:]
@@ -131,24 +210,33 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 			s.mu.Unlock()
 			return model.Event{}, io.EOF
 		}
+		// Check the Next context before blocking: an
+		// already-cancelled context must not initiate a read.
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return model.Event{}, s.fail(err)
+		}
 		s.mu.Unlock()
 
 		// The blocking read runs outside the lock so Close can
 		// proceed concurrently and unblock it.
-		if !s.decoder.Next() {
+		//
+		// Bridge a distinct Next context to invocation
+		// cancellation: when the Next context ends, the
+		// invocation context is cancelled, which aborts the
+		// provider read. The bridge is removed when the read
+		// returns, so a later Next call with a different
+		// context is unaffected.
+		stop := context.AfterFunc(ctx, s.cancel)
+		ok := s.decoder.Next()
+		stop()
+		if !ok {
 			if err := s.decoder.Err(); err != nil {
-				s.mu.Lock()
-				s.failed = fmt.Errorf("openai: stream read failed: %w", err)
-				err = s.failed
-				s.mu.Unlock()
-				return model.Event{}, err
+				return model.Event{}, s.failRead(ctx, err)
 			}
 			// Clean end without the terminal marker: premature
 			// termination, even after a finish reason.
-			s.mu.Lock()
-			s.failed = io.EOF
-			s.mu.Unlock()
-			return model.Event{}, io.EOF
+			return model.Event{}, s.fail(io.EOF)
 		}
 		event := s.decoder.Event()
 		s.mu.Lock()
@@ -163,8 +251,47 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 	}
 }
 
+// fail records the first terminal error and returns it. Later Next
+// calls return the same error instead of emitting events from a
+// stream that already produced an error.
+func (s *stream) fail(err error) error {
+	s.mu.Lock()
+	if s.failed == nil {
+		s.failed = err
+	}
+	err = s.failed
+	s.mu.Unlock()
+	return err
+}
+
+// failRead classifies a failed decoder read. Honest context errors
+// win: a cancelled Next context, a closed stream, or a cancelled
+// invocation context is reported as such, not as a transport
+// failure. The input-budget error is reported unchanged. Anything
+// else is a transport failure with a fixed message: the wrapped
+// error can carry the request URL or transport diagnostics.
+func (s *stream) failRead(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return s.fail(cerr)
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return s.fail(errStreamClosed)
+	}
+	if cerr := s.ctx.Err(); cerr != nil {
+		return s.fail(cerr)
+	}
+	if errors.Is(err, errInputLimit) {
+		return s.fail(errInputLimit)
+	}
+	return s.fail(errors.New("openai: stream read failed"))
+}
+
 // Close releases the stream. It is idempotent and does not wait for
-// remote work: closing the response body unblocks any Next that is
+// remote work: cancelling the invocation context aborts the provider
+// request, and closing the response body unblocks any Next that is
 // waiting on the provider.
 func (s *stream) Close() error {
 	s.mu.Lock()
@@ -174,6 +301,7 @@ func (s *stream) Close() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	s.cancel()
 	return s.decoder.Close()
 }
 
@@ -222,14 +350,19 @@ func isTerminalMarker(data []byte) bool {
 	return string(bytes.TrimSuffix(data, []byte("\n"))) == "[DONE]"
 }
 
-// processChunkLocked normalizes one Chat Completions chunk.
+// processChunkLocked normalizes one Chat Completions chunk. The
+// chunk's consumed fields are strictly validated first (see
+// strict.go): the SDK's decoded values coerce malformed wire data,
+// so no decoded value is trusted before its shape is established.
 func (s *stream) processChunkLocked(chunk *openai.ChatCompletionChunk) error {
-	usage, reported, err := normalizeUsage(chunk)
-	if err != nil {
+	if err := validateChunk(chunk); err != nil {
 		return err
 	}
-	if usage != nil {
-		s.usage = usage
+	usage, reported := normalizeUsage(chunk)
+	if reported {
+		if err := s.mergeUsageLocked(usage); err != nil {
+			return err
+		}
 	}
 	if len(chunk.Choices) == 0 {
 		// The only legitimate choiceless chunk is the trailing
@@ -264,12 +397,6 @@ func (s *stream) processChunkLocked(chunk *openai.ChatCompletionChunk) error {
 		s.hasFinish = true
 	}
 	delta := &choice.Delta
-	if delta.JSON.Audio.Valid() {
-		return fmt.Errorf("openai: audio delta is not supported: %w", model.ErrProtocol)
-	}
-	if delta.JSON.FunctionCall.Valid() {
-		return fmt.Errorf("openai: deprecated function_call delta is not supported: %w", model.ErrProtocol)
-	}
 	if delta.Content != "" {
 		s.pending = append(s.pending, model.Event{
 			Kind:      model.ModelEventTextDelta,
@@ -292,14 +419,47 @@ func (s *stream) processChunkLocked(chunk *openai.ChatCompletionChunk) error {
 	return nil
 }
 
+// mergeUsageLocked merges a newly reported usage frame into the
+// accumulated usage. A later frame may repeat identical values or
+// add fields not yet reported; a different value for an
+// already-reported field is a protocol error, so a prior frame is
+// never silently replaced by a conflicting or partial report.
+func (s *stream) mergeUsageLocked(frame *domain.Usage) error {
+	if s.usage == nil {
+		s.usage = frame
+		return nil
+	}
+	merge := func(dst **int64, src *int64) error {
+		if src == nil {
+			return nil
+		}
+		if *dst != nil && **dst != *src {
+			return fmt.Errorf("openai: conflicting usage report: %w", model.ErrProtocol)
+		}
+		*dst = src
+		return nil
+	}
+	if err := merge(&s.usage.InputTokens, frame.InputTokens); err != nil {
+		return err
+	}
+	if err := merge(&s.usage.OutputTokens, frame.OutputTokens); err != nil {
+		return err
+	}
+	if err := merge(&s.usage.TotalTokens, frame.TotalTokens); err != nil {
+		return err
+	}
+	return nil
+}
+
 // processToolCallDeltaLocked normalizes one tool-call fragment. Wire
 // indices resolve to per-call state, so interleaved fragments of
 // several calls keep their arguments separate. One tool_call_start is
-// emitted per call, before its arguments.
+// emitted per call, before its arguments. The wire index is mapped
+// to the invocation-local Ordinal: arrival order is preserved (no
+// reorder buffer, no ascending-arrival requirement) and the Kernel
+// derives execution order from Ordinal at completion, so a gap in
+// the indices is forwarded and fails there.
 func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoiceDeltaToolCall) error {
-	if !tc.JSON.Index.Valid() {
-		return fmt.Errorf("openai: tool call delta without an index: %w", model.ErrProtocol)
-	}
 	if tc.Index < 0 {
 		return fmt.Errorf("openai: tool call delta with a negative index: %w", model.ErrProtocol)
 	}
@@ -321,6 +481,12 @@ func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoice
 		if s.callIDs[tc.ID] {
 			return fmt.Errorf("openai: duplicate tool call ID: %w", model.ErrProtocol)
 		}
+		if len(s.calls) >= maxToolCalls {
+			return errTooManyToolCalls
+		}
+		if tc.Index > int64(math.MaxInt) {
+			return fmt.Errorf("openai: tool call index out of range: %w", model.ErrProtocol)
+		}
 		state = &toolCallState{id: tc.ID, name: tc.Function.Name}
 		s.calls[tc.Index] = state
 		s.callIDs[tc.ID] = true
@@ -328,6 +494,7 @@ func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoice
 			Kind:     model.ModelEventToolCallStart,
 			CallID:   tc.ID,
 			ToolName: tc.Function.Name,
+			Ordinal:  int(tc.Index),
 		})
 	} else {
 		if tc.ID != "" && tc.ID != state.id {
@@ -338,10 +505,10 @@ func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoice
 		}
 	}
 	if tc.Function.Arguments != "" {
-		if state.args.Len()+len(tc.Function.Arguments) > maxToolCallArgumentsBytes {
+		if state.argsLen+len(tc.Function.Arguments) > maxToolCallArgumentsBytes {
 			return errors.New("openai: tool call arguments exceed the supported size")
 		}
-		state.args.WriteString(tc.Function.Arguments)
+		state.argsLen += len(tc.Function.Arguments)
 		s.pending = append(s.pending, model.Event{
 			Kind:           model.ModelEventToolArgumentsDelta,
 			CallID:         state.id,
@@ -352,40 +519,31 @@ func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoice
 }
 
 // normalizeUsage converts a chunk's reported usage to domain usage.
-// It returns the usage, whether this chunk reported any count, and
-// an error for a malformed frame. Field presence comes from the
-// SDK's metadata: a field that is absent, null, or wrongly typed is
+// It returns the usage and whether this chunk reported any count.
+// Field presence comes from the SDK's metadata, which is trustworthy
+// here because validateChunk already established the shape of every
+// reported count: a field that is absent, null, or wrongly typed is
 // not reported, which is distinct from an explicitly reported zero.
-// A negative reported count is invalid usage, a protocol error.
-func normalizeUsage(chunk *openai.ChatCompletionChunk) (*domain.Usage, bool, error) {
+// No total is inferred.
+func normalizeUsage(chunk *openai.ChatCompletionChunk) (*domain.Usage, bool) {
 	if !chunk.JSON.Usage.Valid() {
-		return nil, false, nil
+		return nil, false
 	}
 	usage := &domain.Usage{}
 	reported := false
-	set := func(field **int64, present bool, value int64) error {
+	set := func(field **int64, present bool, value int64) {
 		if !present {
-			return nil
-		}
-		if value < 0 {
-			return fmt.Errorf("openai: negative token count: %w", model.ErrProtocol)
+			return
 		}
 		v := value
 		*field = &v
 		reported = true
-		return nil
 	}
-	if err := set(&usage.InputTokens, chunk.Usage.JSON.PromptTokens.Valid(), chunk.Usage.PromptTokens); err != nil {
-		return nil, false, err
-	}
-	if err := set(&usage.OutputTokens, chunk.Usage.JSON.CompletionTokens.Valid(), chunk.Usage.CompletionTokens); err != nil {
-		return nil, false, err
-	}
-	if err := set(&usage.TotalTokens, chunk.Usage.JSON.TotalTokens.Valid(), chunk.Usage.TotalTokens); err != nil {
-		return nil, false, err
-	}
+	set(&usage.InputTokens, chunk.Usage.JSON.PromptTokens.Valid(), chunk.Usage.PromptTokens)
+	set(&usage.OutputTokens, chunk.Usage.JSON.CompletionTokens.Valid(), chunk.Usage.CompletionTokens)
+	set(&usage.TotalTokens, chunk.Usage.JSON.TotalTokens.Valid(), chunk.Usage.TotalTokens)
 	if !reported {
-		return nil, false, nil
+		return nil, false
 	}
-	return usage, true, nil
+	return usage, true
 }

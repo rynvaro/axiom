@@ -3,7 +3,6 @@ package openai
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -31,6 +30,15 @@ var _ model.Model = (*Model)(nil)
 // automatic retries are disabled explicitly, so a provider failure
 // is reported once and never retried, replayed, or fallen back at
 // the adapter layer. An empty API key sends no Authorization header.
+//
+// The client is constructed from exactly the agreed options: the
+// SDK's NewClient reads ambient process environment
+// (OPENAI_API_KEY, OPENAI_ADMIN_KEY, OPENAI_ORG_ID,
+// OPENAI_PROJECT_ID, OPENAI_WEBHOOK_SECRET, OPENAI_BASE_URL,
+// OPENAI_CUSTOM_HEADERS) into its defaults, and the SDK exposes no
+// public opt-out for that behavior (the marker is internal to the
+// SDK), so NewClient is never called. Nothing outside Config
+// contributes authentication or headers to a request.
 func New(cfg Config) (*Model, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -44,7 +52,7 @@ func New(cfg Config) (*Model, error) {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
 	}
 	return &Model{
-		client:       openai.NewClient(opts...),
+		client:       openai.Client{Options: opts},
 		disableUsage: cfg.DisableUsage,
 	}, nil
 }
@@ -73,22 +81,45 @@ func (m *Model) Stream(ctx context.Context, req model.Request) (model.Stream, er
 	if err != nil {
 		return nil, err
 	}
+	// The stream owns a per-invocation context derived from the
+	// caller's: cancelling it aborts the provider request, which
+	// is how an independent Next context ends a blocked read.
+	// The cancel function travels with the stream; every error
+	// path below releases it here.
+	invCtx, cancel := context.WithCancel(ctx)
 	var raw *http.Response
-	err = m.client.Post(ctx, "chat/completions", params, &raw, option.WithJSONSet("stream", true))
+	err = m.client.Post(invCtx, "chat/completions", params, &raw, option.WithJSONSet("stream", true))
 	if err != nil {
+		cancel()
 		var apiErr *openai.Error
 		if errors.As(err, &apiErr) {
 			return nil, newProviderError(apiErr.StatusCode)
 		}
-		return nil, fmt.Errorf("openai: provider request failed: %w", err)
+		// A transport failure is reported as a fixed error: the
+		// wrapped error can carry the request URL or transport
+		// diagnostics. A context error is returned honestly, so
+		// the caller can tell cancellation from failure.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, errors.New("openai: provider request failed")
 	}
 	if raw == nil {
+		cancel()
 		return nil, errors.New("openai: provider returned no response")
 	}
+	if raw.Body == nil {
+		cancel()
+		return nil, errors.New("openai: provider returned no response body")
+	}
+	// Bound the total bytes read in this invocation at the body
+	// boundary, before the decoder sees them.
+	raw.Body = &limitedBody{reader: &limitedReader{r: raw.Body}, body: raw.Body}
 	decoder := ssestream.NewDecoder(raw)
 	if decoder == nil {
+		cancel()
 		_ = raw.Body.Close()
 		return nil, errors.New("openai: provider returned an unreadable response")
 	}
-	return newStream(decoder), nil
+	return newStream(invCtx, cancel, decoder), nil
 }

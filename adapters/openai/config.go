@@ -2,7 +2,6 @@ package openai
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -48,17 +47,30 @@ func (c Config) effectiveBaseURL() string {
 
 // validate reports whether the configuration can build a client.
 // It fails fast in New so a bad endpoint is a construction error,
-// not a request-time surprise.
+// not a request-time surprise. Validation errors are fixed strings:
+// they never echo the configured URL, so a URL carrying user info
+// or other sensitive parts cannot leak into an error. A base URL
+// with user info, a query, or a fragment is ambiguous (the SDK
+// would append the API path to it) and is rejected.
 func (c Config) validate() error {
 	u, err := url.Parse(c.effectiveBaseURL())
 	if err != nil {
-		return fmt.Errorf("openai: invalid base URL: %w", err)
+		return errors.New("openai: invalid base URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("openai: base URL scheme must be http or https: %q", c.effectiveBaseURL())
+		return errors.New("openai: base URL scheme must be http or https")
 	}
 	if u.Host == "" {
 		return errors.New("openai: base URL has no host")
+	}
+	if u.User != nil {
+		return errors.New("openai: base URL must not contain user info")
+	}
+	if u.RawQuery != "" {
+		return errors.New("openai: base URL must not contain a query")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return errors.New("openai: base URL must not contain a fragment")
 	}
 	return nil
 }

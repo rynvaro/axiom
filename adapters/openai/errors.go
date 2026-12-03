@@ -22,6 +22,20 @@ var ErrEmptyModelRef = errors.New("openai: model reference is empty")
 // an adapter-local lifecycle error, never a protocol error.
 var errStreamClosed = errors.New("openai: stream is closed")
 
+// errInputLimit reports that a provider stream exceeded the
+// adapter's per-invocation input budget. It is an adapter-local
+// resource limit, not a provider protocol violation: the engine
+// classifies it as a model error. The limit bounds the total SSE
+// bytes read in one invocation, so a multi-line event without a
+// delimiter cannot accumulate unbounded memory.
+var errInputLimit = errors.New("openai: stream input exceeds the supported size")
+
+// errTooManyToolCalls reports that a provider stream announced more
+// tool calls than the adapter supports in one invocation. Like the
+// input budget it is an adapter-local resource limit, classified by
+// the engine as a model error, not a protocol error.
+var errTooManyToolCalls = errors.New("openai: too many tool calls in one invocation")
+
 // newProviderError renders a provider HTTP rejection safely: the
 // status code is the operator's diagnostic, while the provider's
 // error message is never forwarded, so no provider payload leaks
