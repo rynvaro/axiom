@@ -32,7 +32,8 @@ model, err := openai.New(openai.Config{
   留：`https://example.invalid/v1` 会访问
   `https://example.invalid/v1/chat/completions`。为空时使用
   `https://api.openai.com/v1`。该值必须是带 host 的 `http` 或
-  `https` URL；`New` 会拒绝其他值。
+  `https` URL；带 user info、query 或 fragment 的 URL 有歧义，
+  会被拒绝。`New` 会拒绝其他值，且校验错误绝不回显 URL。
 - **APIKey。**作为 `Authorization` 头发送的 bearer token。为
   空时不发送该头，适用于无需认证的本地端点。密钥绝不记日志。
 - **HTTPClient。**提供方请求的传输层。必须可并发使用，并遵
@@ -47,6 +48,14 @@ model, err := openai.New(openai.Config{
 自动重试、回退或重放：SDK 的重试已显式关闭
 （`WithMaxRetries(0)`），提供方失败只报告一次。
 
+客户端完全按约定的配置构建：SDK 的环境默认值
+（`OPENAI_API_KEY`、`OPENAI_ADMIN_KEY`、`OPENAI_ORG_ID`、
+`OPENAI_PROJECT_ID`、`OPENAI_WEBHOOK_SECRET`、
+`OPENAI_BASE_URL`、`OPENAI_CUSTOM_HEADERS`）永远不会被读取，
+因此配置之外的任何东西都不会给请求贡献认证或请求头。SDK 没
+有公开的环境默认值退出开关，因此适配器从不调用 SDK 的
+`NewClient`。
+
 ## 支持的协议
 
 - **API：**Chat Completions（`POST chat/completions`，
@@ -59,12 +68,24 @@ model, err := openai.New(openai.Config{
   失败的工具结果在其 tool 消息中渲染为明确失败的内容
   （`Tool call failed: <code>: <message>`），绝不伪造成成功。
 - **工具：**仅函数工具。工具名、描述与 JSON Schema 参数原样
-  传递；空 schema 会省略。调用身份限定在单次模型响应内：
-  wire 调用 ID 即该响应内的 `CallID`。
+  传递；空 schema 会省略。Schema 中的数字精确保留：像
+  `9007199254740993` 这样的值会以同一字面量到达提供方，不会
+  经过 `float64` 舍入，也不会被引成字符串。调用身份限定在单
+  次模型响应内：wire 调用 ID 即该响应内的 `CallID`。
 - **流式：**增量文本以 `text_delta` 事件到达。工具调用参数
   按 wire index 分片到达，交错的多个调用各自保持参数独立。
-  每个调用在参数到达前恰好发出一次 `tool_call_start`。拒绝
-  （refusal）增量会作为文本输出，不会让响应被悄悄清空。
+  每个调用在参数到达前恰好发出一次 `tool_call_start`。wire
+  工具调用 index 会映射为该事件上的调用内 `Ordinal`：到达顺
+  序保持不变（无重排缓冲，不要求按升序到达），内核在完成时
+  按 `Ordinal` 决定执行顺序，因此 index 中的缺口会被转发，
+  并在完成时作为协议错误失败。拒绝（refusal）增量会作为文
+  本输出，不会让响应被悄悄清空。
+- **Wire 校验：**适配器消费的字段在使用前会按原始 JSON 文
+  本严格校验。必需的 index 必须是已出现的 JSON 整数；出现
+  的 content、refusal、调用 ID、名称与参数分片必须是字符串；
+  Usage 计数必须是非负 JSON 整数。音频与 `function_call` 增
+  量会被拒绝。SDK 解码后的值会把畸形的 wire 数据强制转换，
+  因此已出现但畸形的字段是协议错误，不会被悄悄丢弃。
 - **完成原因：**`stop`、`tool_calls`、`length` 与
   `content_filter` 映射到模型契约。`length` 与
   `content_filter` 是失败的完成，会使 Run 失败。其他原因都
@@ -73,7 +94,15 @@ model, err := openai.New(openai.Config{
   缺失、`null` 或类型错误的计数视为未报告，与明确报告的零
   不同。尾部 Usage 帧（空 choices、带 Usage）在完成前收集；
   从未报告 Usage 时完成事件携带 `nil`。总数仅在提供方报告
-  时使用，绝不由输入与输出推导。
+  时使用，绝不由输入与输出推导。多个 Usage 帧到达时，后到
+  的帧可以重复相同的值或补充尚未报告的字段；对已报告字段给
+  出不同值是协议错误，因此先前的帧绝不会被冲突或部分报告悄
+  悄替换。
+- **取消：**每次调用拥有可取消的上下文。`Next` 调用遵守与调
+  用上下文不同的上下文：取消一次 `Next` 读取会中止提供方请
+  求，且取消的读取是终结性的——之后不再返回已排队的事件，
+  流也不会重放。`Close` 会取消并释放请求；它是幂等的，会解
+  除阻塞的 `Next`。
 
 ## 完成规则
 
@@ -91,14 +120,16 @@ model, err := openai.New(openai.Config{
 | 情况 | 适配器信号 | 引擎归类 |
 | --- | --- | --- |
 | 传输失败、提供方 HTTP 拒绝、带内提供方流错误 | 普通错误（不转发提供方消息） | `model_error` |
-| 畸形 chunk、工具调用身份或 index 不一致、未知完成原因、无效终结帧、负 Usage | 匹配 `model.ErrProtocol` 的错误 | `protocol_error` |
+| 畸形 chunk、已出现但畸形的消费字段、工具调用身份或 index 不一致、未知完成原因、无效终结帧、负 Usage、冲突的 Usage 报告 | 匹配 `model.ErrProtocol` 的错误 | `protocol_error` |
 | 无 `[DONE]` 的干净结束 | `io.EOF` | `protocol_error` |
+| 单次调用输入超过 16 MiB、单次调用工具超过 64 个 | 适配器本地限额错误（普通错误，与 `model.ErrProtocol` 不同） | `model_error` |
 | 非空 `FailureNotices`、空 `ModelRef` | 在任何提供方请求前拒绝 | `model_error` |
 | 上下文取消或调用超时 | 上下文错误 | 上下文结果优先 |
 
 适配器自身的错误文本仅作诊断：引擎将 Stream 与 Next 的错误
 映射为固定的安全消息并丢弃适配器的文本。直接调用者可以自
-行检查适配器错误。
+行检查适配器错误。传输错误绝不暴露请求 URL 或传输诊断信息，
+任何错误都不携带凭据或原始提供方载荷。
 
 ## 限制
 
@@ -113,9 +144,14 @@ model, err := openai.New(openai.Config{
   增量与已废弃的 `function_call` 增量都会作为协议错误被拒绝。
 - **无重试。**失败的调用只报告一次；是否在 Run 层面重试由
   宿主决定。
-- **资源边界。**SDK 解码器限定单个 SSE 行（约 32 MiB）。单个
-  工具调用累积的参数限定为 1 MiB，与引擎的参数上限一致；超
-  出的参数会使调用作为普通错误失败。
+- **资源边界。**单次调用的总输入限定为 16 MiB：SDK 解码器
+  限定单个 SSE 行（约 32 MiB），但单个 SSE 事件可以跨任意多
+  行、一个流可以有任意多事件，因此仅靠行上限无法限定单次调
+  用。超出预算会以明确的限额错误使调用失败，而不是伪造干净
+  的 EOF。单个工具调用累积的参数限定为 1 MiB，与引擎的参数
+  上限一致；仅保留累积的字节数（文本由引擎组装），超出会使
+  调用作为普通错误失败。单次调用最多接受 64 个工具调用。这
+  些是适配器本地限额，不是内核的工具拒绝或 Run 限额语义。
 - **不对未测试的提供方声称兼容。**适配器是针对确定性本地
   fixture 验证的，不是针对每个 OpenAI 兼容端点。偏离 Chat
   Completions 流式契约的提供方（缺失 `[DONE]`、非标准完成原
@@ -129,12 +165,15 @@ model, err := openai.New(openai.Config{
 go test ./adapters/openai/ ./tests/integration/openai/
 ```
 
-`adapters/openai/` 是单元与 fixture 测试（请求映射、流式归
-一化、Usage 存在性、失败通知、取消、关闭、错误归类）。
-`tests/integration/openai/` 通过公共 Kernel API
+`adapters/openai/` 是单元与 fixture 测试（请求映射、精确的
+Schema 数字、流式归一化、严格的 wire 校验、Usage 存在性与合
+并、失败通知、独立的 `Next` 取消、关闭、资源限额、环境隔离、
+错误归类）。`tests/integration/openai/` 通过公共 Kernel API
 （`NewKernel` / `Start` / `Wait`）对本地测试服务器驱动真
-实适配器：一次文本 Run、一次工具往返、一次畸形流导致 Run
-失败，以及一次保留的失败通知阻塞下一个 Run。
+实适配器：一次文本 Run、一次工具往返、一次反序工具调用声明
+（证明声明的执行顺序与后续请求历史）、一次 ordinal 缺口使
+Run 失败且不执行任何工具、一次畸形流导致 Run 失败，以及一
+次保留的失败通知阻塞下一个 Run。
 
 ## 真实验证
 

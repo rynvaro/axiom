@@ -33,7 +33,9 @@ model, err := openai.New(openai.Config{
   prefix is preserved: `https://example.invalid/v1` reaches
   `https://example.invalid/v1/chat/completions`. An empty value
   selects `https://api.openai.com/v1`. The value must be an
-  `http` or `https` URL with a host; `New` rejects anything else.
+  `http` or `https` URL with a host; a URL carrying user info, a
+  query, or a fragment is ambiguous and is rejected. `New` rejects
+  anything else, and validation errors never echo the URL.
 - **APIKey.** The bearer token sent as the `Authorization` header.
   An empty value sends no header, which suits local endpoints
   without authentication. The key is never logged.
@@ -52,6 +54,14 @@ adapter runs no background goroutine and performs no automatic
 retry, fallback, or replay: SDK retries are disabled explicitly
 (`WithMaxRetries(0)`), so a provider failure is reported once.
 
+The client is built from exactly the agreed configuration: the
+SDK's environment defaults (`OPENAI_API_KEY`, `OPENAI_ADMIN_KEY`,
+`OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`, `OPENAI_WEBHOOK_SECRET`,
+`OPENAI_BASE_URL`, `OPENAI_CUSTOM_HEADERS`) are never read, so
+nothing outside `Config` contributes authentication or headers to
+a request. There is no public SDK opt-out for that behavior, so
+the adapter never calls the SDK's `NewClient`.
+
 ## Supported protocol
 
 - **API:** Chat Completions (`POST chat/completions`, `stream: true`).
@@ -68,14 +78,29 @@ retry, fallback, or replay: SDK retries are disabled explicitly
   success.
 - **Tools:** function tools only. The tool name, description, and
   JSON Schema parameters pass through; an empty schema is omitted.
-  The call identity is scoped to its model response: the wire call
-  ID is the `CallID` within the response.
+  Schema numbers are preserved exactly: a value such as
+  `9007199254740993` reaches the provider as the same literal, not
+  rounded through `float64` or quoted as a string. The call
+  identity is scoped to its model response: the wire call ID is
+  the `CallID` within the response.
 - **Streaming:** incremental text arrives as `text_delta` events.
   Tool-call arguments arrive as fragments, resolved per wire index,
   so interleaved calls keep their arguments separate. One
-  `tool_call_start` is emitted per call, before its arguments. A
-  refusal delta is surfaced as text, so the response is not silently
-  emptied.
+  `tool_call_start` is emitted per call, before its arguments. The
+  wire tool-call index is mapped to the invocation-local `Ordinal`
+  on that event: arrival order is preserved (no reorder buffer, no
+  ascending-arrival requirement), and the Kernel derives execution
+  order from `Ordinal` at completion, so a gap in the indices is
+  forwarded and fails there as a protocol error. A refusal delta is
+  surfaced as text, so the response is not silently emptied.
+- **Wire validation:** fields the adapter consumes are strictly
+  validated from their raw JSON text before use. Required indices
+  must be present JSON integers; content, refusal, call IDs, names,
+  and argument fragments must be strings when present; usage counts
+  must be non-negative JSON integers. Audio and `function_call`
+  deltas are rejected. The SDK's decoded values coerce malformed
+  wire data, so a present-but-malformed field is a protocol error,
+  not a silently dropped value.
 - **Finish reasons:** `stop`, `tool_calls`, `length`, and
   `content_filter` map to the model contract. `length` and
   `content_filter` are unsuccessful completions that fail the Run.
@@ -87,7 +112,18 @@ retry, fallback, or replay: SDK retries are disabled explicitly
   populated) is collected before completion; if no usage is ever
   reported, the completed event carries `nil`. The total is used
   only when the provider reported it and is never derived from
-  input and output.
+  input and output. When several usage frames arrive, a later frame
+  may repeat identical values or add fields not yet reported; a
+  different value for an already-reported field is a protocol
+  error, so a prior frame is never silently replaced by a
+  conflicting or partial report.
+- **Cancellation:** each invocation owns a cancellable context. A
+  `Next` call honors a context distinct from the invocation
+  context: cancelling a `Next` read aborts the provider request,
+  and a cancelled read is terminal — no queued event is returned
+  afterwards and the stream never replays. `Close` cancels and
+  releases the request; it is idempotent and unblocks a blocked
+  `Next`.
 
 ## Completion rule
 
@@ -109,15 +145,18 @@ precedence.
 | Condition | Adapter signal | Engine classification |
 | --- | --- | --- |
 | Transport failure, provider HTTP rejection, in-band provider stream error | ordinary error (provider messages are not forwarded) | `model_error` |
-| Malformed chunk, inconsistent tool-call identity or index, unknown finish reason, invalid terminal framing, negative usage | error matching `model.ErrProtocol` | `protocol_error` |
+| Malformed chunk, present-but-malformed consumed field, inconsistent tool-call identity or index, unknown finish reason, invalid terminal framing, negative usage, conflicting usage reports | error matching `model.ErrProtocol` | `protocol_error` |
 | Clean end without `[DONE]` | `io.EOF` | `protocol_error` |
+| Input beyond 16 MiB, more than 64 tool calls in one invocation | adapter-local limit error (ordinary error, distinct from `model.ErrProtocol`) | `model_error` |
 | Non-empty `FailureNotices`, empty `ModelRef` | rejected before any provider request | `model_error` |
 | Context cancelled or invocation timed out | context error | context outcome wins |
 
 The adapter's own error text is diagnostic only: the engine maps
 Stream and Next errors to fixed safe messages and discards the
 adapter's text. A direct caller can inspect the adapter error
-itself.
+itself. Transport errors never expose the request URL or
+transport diagnostics, and no error carries credentials or raw
+provider payloads.
 
 ## Limitations
 
@@ -135,10 +174,18 @@ itself.
   `function_call` delta are rejected as protocol errors.
 - **No retries.** A failed invocation is reported once; the host
   decides whether to retry at the Run level.
-- **Resource bounds.** The SDK decoder bounds one SSE line
-  (about 32 MiB). One tool call's accumulated arguments are bounded
-  at 1 MiB, matching the engine's parameter limit; larger arguments
-  fail the invocation as an ordinary error.
+- **Resource bounds.** Total input per invocation is bounded at
+  16 MiB: the SDK decoder bounds one SSE line (about 32 MiB), but
+  a single SSE event may span arbitrarily many lines and a stream
+  arbitrarily many events, so the line bound alone cannot bound an
+  invocation. Exceeding the budget fails the invocation with an
+  explicit limit error, not a fabricated clean EOF. One tool call's
+  accumulated arguments are bounded at 1 MiB, matching the engine's
+  parameter limit; only the accumulated byte count is retained (the
+  engine assembles the text), and larger arguments fail the
+  invocation as an ordinary error. At most 64 tool calls are
+  accepted per invocation. These are adapter-local limits; they are
+  not the Kernel's tool-rejection or Run-limit semantics.
 - **No compatibility claim for untested providers.** The adapter
   is verified against deterministic local fixtures, not against
   every OpenAI-compatible endpoint. A provider that deviates from
@@ -155,13 +202,17 @@ go test ./adapters/openai/ ./tests/integration/openai/
 ```
 
 `adapters/openai/` holds the unit and fixture tests (request
-mapping, streaming normalization, usage presence, failure
-notices, cancellation, close, error classification).
+mapping, exact schema numbers, streaming normalization, strict
+wire validation, usage presence and merge, failure notices,
+independent `Next` cancellation, close, resource limits,
+environment isolation, error classification).
 `tests/integration/openai/` drives the real adapter through the
 public Kernel (`NewKernel` / `Start` / `Wait`) against a local
-test server: a text Run, a tool round trip, a malformed stream
-failing the Run, and a retained failure notice blocking the next
-Run.
+test server: a text Run, a tool round trip, reversed tool-call
+announcements proving declared execution order and the subsequent
+request history, an ordinal gap failing the Run with no tool
+execution, a malformed stream failing the Run, and a retained
+failure notice blocking the next Run.
 
 ## Live verification
 
