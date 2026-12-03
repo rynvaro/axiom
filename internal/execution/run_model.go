@@ -1,4 +1,4 @@
-package axiom
+package execution
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/rynvaro/axiom/domain"
 	"github.com/rynvaro/axiom/event"
+	"github.com/rynvaro/axiom/internal/nilcheck"
 	"github.com/rynvaro/axiom/model"
 )
 
@@ -86,7 +87,7 @@ func (r *runState) modelRound() (*modelResponse, *runFailure) {
 		}
 		return nil, modelFailure(r.ref, "model invocation failed")
 	}
-	if isNilDependency(stream) {
+	if nilcheck.IsNil(stream) {
 		// A successful Stream with no stream is a malformed
 		// protocol, not a successful invocation: there is nothing
 		// to consume, and a nil dereference must never follow.

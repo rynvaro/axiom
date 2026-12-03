@@ -3,10 +3,10 @@ package tool
 import (
 	"bytes"
 	"fmt"
-	"reflect"
 	"sync"
 
 	"github.com/rynvaro/axiom/domain"
+	"github.com/rynvaro/axiom/internal/nilcheck"
 )
 
 // StaticRegistry is a minimal in-process registry: a fixed set of
@@ -41,7 +41,7 @@ func NewStaticRegistry() *StaticRegistry {
 // executor, an invalid definition, or a name that is already
 // registered is rejected deterministically and registers nothing.
 func (r *StaticRegistry) Register(definition domain.ToolDefinition, executor Executor) error {
-	if isNilExecutor(executor) {
+	if nilcheck.IsNil(executor) {
 		return fmt.Errorf("tool: executor must not be nil")
 	}
 	if err := ValidateDefinition(definition); err != nil {
@@ -58,25 +58,6 @@ func (r *StaticRegistry) Register(definition domain.ToolDefinition, executor Exe
 	}
 	r.tools[definition.Name] = registeredTool{definition: definition, executor: executor}
 	return nil
-}
-
-// isNilExecutor reports whether executor is nil. A plain == nil
-// check catches only a nil interface; a typed-nil executor (a nil
-// *myExecutor stored in the interface) would pass it and fail later
-// at the first call, so nil-capable dynamic kinds are checked with
-// reflection. The check runs at admission, before any binding is
-// installed.
-func isNilExecutor(executor Executor) bool {
-	if executor == nil {
-		return true
-	}
-	value := reflect.ValueOf(executor)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
-		return value.IsNil()
-	default:
-		return false
-	}
 }
 
 // Resolve returns the definition and executor for a registered tool
