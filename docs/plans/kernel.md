@@ -8,7 +8,7 @@
 
 Focus on a reliable, independently embeddable single-Run Kernel. Develop only the concrete adapters and examples necessary to exercise its contracts. Defer the final project/module organization and full Runtime composition, memory products and orchestration until their respective planning stages.
 
-Baseline: main at `341635ded08464131437018a1434498b5dfb2fd1` (PR #24 merged). All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
+Pre-A0 baseline: main at `341635ded08464131437018a1434498b5dfb2fd1` (PR #24 merged). The A0 implementation evidence below is from PR #27 at code revision `01ff60c`; completion remains gated on review and merge. All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
 
 | Area | Implemented | Current limitation |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Priorities express current judgment, not version commitments or dates. A candida
 
 | Priority | Workstream | Boundary | Next decision / evidence |
 | --- | --- | --- | --- |
-| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Adopt the selected layout; preserve behavior and API before real-model integration. |
+| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Implemented in PR #27; complete on reviewed merge, before real-model integration. |
 | P0 / 2 | Real model adapter | Outside Kernel; required validation companion | OpenAI-compatible streaming adapter using existing Model/Stream contracts. |
 | P0 / 3 | Real execution validation | Example / consumer outside Kernel | Multi-turn chat, incremental output and actual tool calls through one Kernel. |
 | P0 / 4 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
@@ -46,9 +46,9 @@ Context and durable-execution design can be discussed independently after the re
 
 **Direction selected by the maintainer:** adopt the private-engine layout now, before real-model integration or new execution mechanisms. This activates the optional `internal/execution` boundary already contemplated by [proposal 0002](../proposals/0002-package-architecture.md); the accepted shared-domain and focused-port architecture remains intact.
 
-The root package currently contains public API and the complete single-Run implementation. Isolate the latter so future Context, Checkpoint, Resume and execution-control changes can evolve without crowding the public entry point. This is a behavior-preserving refactor, not a new runtime facade or a redesign of the execution loop.
+**Implementation record:** [Issue #26](https://github.com/rynvaro/axiom/issues/26), [PR #27](https://github.com/rynvaro/axiom/pull/27), code revision `01ff60c`. The single-Run implementation has been extracted from root so future Context, Checkpoint, Resume and execution-control changes can evolve without crowding the public entry point. This is a behavior-preserving refactor, not a new Runtime facade or a redesigned execution loop.
 
-Target responsibility layout (filenames illustrative, not a requirement to create empty files):
+Implemented responsibility layout (tests omitted except for the shared predicate):
 
 ```text
 axiom/
@@ -56,14 +56,18 @@ axiom/
 ├── kernel.go              # Public Kernel API
 ├── run_handle.go          # Canonical public RunHandle
 ├── internal/
-│   └── execution/
-│       ├── run.go         # Execution loop
-│       ├── run_state.go   # State and commit mechanics
-│       ├── run_handle.go  # Concrete handle implementation
-│       ├── run_model.go   # Model interaction and request assembly
-│       ├── run_tool.go    # Tool execution
-│       ├── run_events.go  # Event production
-│       └── run_terminal.go # Terminal and exceptional outcomes
+│   ├── execution/
+│   │   ├── admission.go      # Admission and startup
+│   │   ├── run.go            # Execution loop
+│   │   ├── run_state.go      # State and commit mechanics
+│   │   ├── run_handle.go     # Concrete handle implementation
+│   │   ├── run_model.go      # Model interaction and request assembly
+│   │   ├── run_tool.go       # Tool execution
+│   │   ├── run_events.go     # Event production
+│   │   └── run_terminal.go   # Terminal and exceptional outcomes
+│   └── nilcheck/          # Shared typed-nil predicate
+│       ├── nilcheck.go
+│       └── nilcheck_test.go
 ├── domain/
 ├── model/
 ├── tool/
@@ -72,12 +76,14 @@ axiom/
 └── examples/
 ```
 
-The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The file tree illustrates implementation responsibilities; it omits tests, which remain organized by the boundary they verify.
+The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The tree shows implementation responsibilities. Public behavioral tests remain at root in `package axiom_test`; the optional fixture split was not needed. `start_error_mapping_test.go` covers the moved host-facing error boundary; the existing Calculator source remains unchanged.
+
+Root validates injected dependencies and constructs `execution.Engine` once per Kernel. `Engine.Start` owns cohesive admission/startup and returns its concrete handle; root maps host-facing errors for Start and GetRun. The engine holds dependencies, not shared Run state. The stdlib-only `internal/nilcheck` leaf consolidates typed-nil checks for the constructor, admission-time Executor, Model Stream and registry registration. Each caller retains its own validation and error semantics.
 
 Scope and constraints:
 - Root `axiom` retains `Kernel`, `NewKernel`, `Start`, `GetRun` and the single canonical `RunHandle` interface. Preserve their existing signatures, import paths, returned errors and behavioral contracts. No consumer should need to import `internal/execution`.
 - Move cohesive execution state, model/tool loop, request assembly, event production, commit/terminal handling and concrete RunHandle implementation into the private engine. Review admission, prepared tool bindings, Session reservation and dependency ownership together; do not mechanically move files or expose mutable internal state just to bridge packages.
-- Enforce acyclic dependencies: root → internal/execution → domain and focused ports; root may also depend on the ports directly. The private engine must not import root, concrete adapters or future higher-level modules. Its concrete handle can satisfy the root interface structurally; no duplicate public contracts or aliases to disguise cycles.
+- Enforce acyclic dependencies: root → internal/execution → domain and focused ports; root may also depend on the ports directly. Root, execution and tool registration may import the stdlib-only `internal/nilcheck` leaf. The private engine must not import root, concrete adapters or future higher-level modules. Its concrete handle can satisfy the root interface structurally; no duplicate public contracts or aliases to disguise cycles.
 - Preserve external-package behavioral tests (`package axiom_test`); keep tests against the public API authoritative. Move or add internal tests only where a real private invariant needs them. If shared test fixtures need organization, split by Model/Tool/Store/helper responsibility without making a public test API or deleting coverage.
 - Do not mix provider adapters, new lifecycle states, recovery implementation, new dependencies or unrelated cleanup into this migration. No module split, no package relocation solely for appearance.
 
@@ -85,6 +91,7 @@ Acceptance and documentation:
 - Review the exact migration boundary and dependency graph in the scoped Issue/PR before implementation; use the existing proposal 0002 decision as the basis. If the detailed design requires a new public contract or a substantive boundary change beyond that proposal, review a focused Proposal first.
 - Confirm the import graph with `go list -deps ./...`, and run the required gofmt/vet/build/test/race checks on the actual revision with supported Go versions. Preserve existing behavioral coverage and regression cases, especially admission atomicity, state transitions, limits, tool correlation, failure-history publication, cancellation, event ordering/overflow and terminal commit failures. Run the existing Calculator example normally and with cached dependencies offline; report actual results and limitations.
 - Review both root READMEs, especially **Quick Start**, Core API, Usage/architecture diagrams and Development/Layout. Keep the Quick Start public integration flow and imports unchanged if compatible; update code snippets, explanations or diagrams where the refactor actually affects them. Verify linked example source and run instructions, and update bilingual architecture/specification/package documentation where implementation ownership is described. Do not claim a changed public API merely because implementation files moved.
+- Verification evidence: PR #27 reports gofmt/vet/test/race/build passing on Go 1.26.11 and 1.27.4 at `01ff60c` (209 top-level tests, 391 including subtests, zero failures), plus normal and cached-dependency offline Calculator runs. This documentation update does not independently rerun those checks. Logical architecture diagrams, public API examples and behavioral contracts are unchanged; synchronize only documentation affected by actual package ownership and planning/engineering records.
 - Completion means a reviewed, merged, independently usable Kernel with the same observable execution semantics and a clean private-engine boundary. A1 and A2 proceed after this migration; no release publication or future feature authorization is implied.
 
 ### A1. OpenAI-compatible Model Adapter (after A0)
@@ -169,13 +176,13 @@ Do not implement Manager, Planner, DAG, Scheduler, Worker Pool, multi-Agent coor
 | --- | --- | --- |
 | Overall direction | Kernel-first composable runtime; Kernel remains independently usable. | Final Go module/repository organization, optional facade. |
 | Immediate scope | Finish the Kernel mechanisms and validate with necessary adapters/examples. | Detailed scope of each new feature and version. |
-| Execution engine layout | Maintainer selected private internal/execution first; root retains public API. | Exact migration boundary, internal collaboration and file organization. |
+| Execution engine layout | A0 implementation in PR #27: private `internal/execution`, root public API, shared `internal/nilcheck`; error mapping remains at root. | None for A0 design; documentation review and merge remain the completion gate. |
 | Model adapters | Unified interface is already in Kernel; concrete implementations stay outside it. | First adapter protocol details, SDK/dependencies, packaging. |
 | Memory/context | Kernel owns history and necessary generic extension mechanisms; policies outside. | Whether existing wrappers suffice and precise safe processing contract. |
 | Recovery | Correct resume/ownership/state transitions require Kernel/Store primitives; coordination outside. | Recovery contract, backend semantics, uncertain side effects. |
 | Orchestration | Outside single-Run Kernel. | Later independent planning. |
 
-**Next discussion:** review this plan and define the A0 migration scope and acceptance criteria, then implement through a separate Issue/PR. After A0 is merged, proceed with A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
+**Next discussion:** finish A0 documentation review and merge PR #27. After A0 is merged, proceed with A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
 
 ## 7. Maintenance workflow
 

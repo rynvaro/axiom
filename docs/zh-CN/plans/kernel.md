@@ -8,7 +8,7 @@
 
 聚焦可靠、可独立嵌入的单 Run Kernel。只开发验证其契约所必需的具体适配器和示例。最终项目/模块组织方式、完整 Runtime 组装、记忆产品和编排留待各自的规划阶段。
 
-基线：main 分支 `341635ded08464131437018a1434498b5dfb2fd1`（PR #24 已合并）。[跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1) 中 v0.0.1 范围内的实现任务全部完成；发布验收与正式发布仍是独立事项。下表基于当前代码及此前审查证据，不代表重新执行了 Go 测试套件。
+A0 前的基线：main 分支 `341635ded08464131437018a1434498b5dfb2fd1`（PR #24 已合并）。下文记录 PR #27 代码修订 `01ff60c` 的 A0 实施证据；完成仍以审查及合并为准。[跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1) 中 v0.0.1 范围内的实现任务全部完成；发布验收与正式发布仍是独立事项。下表基于当前代码及此前审查证据，不代表重新执行了 Go 测试套件。
 
 | 领域 | 已实现 | 当前限制 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 
 | 优先级 | 工作方向 | 边界 | 下一步决策/验证 |
 | --- | --- | --- | --- |
-| P0 / 1 | 私有执行引擎迁移 | 根包公共 API + internal/execution | 采用私有执行引擎布局；保持行为及公共 API 不变，完成迁移后再接入真实模型。 |
+| P0 / 1 | 私有执行引擎迁移 | 根包公共 API + internal/execution | 已在 PR #27 实施；审查合并后完成，再接入真实模型。 |
 | P0 / 2 | 真实模型适配器 | Kernel 外；必要的配套验证 | 使用现有 Model/Stream 契约实现 OpenAI-compatible 流式适配器。 |
 | P0 / 3 | 真实执行验证 | Kernel 外的示例/消费者 | 使用同一 Kernel 验证多轮聊天、增量输出与真实工具调用。 |
 | P0 / 4 | 上下文处理契约 | Kernel 机制，外部策略 | 判断现有 Model 包装是否足够；仅为无法满足的需求设计最小扩展。 |
@@ -46,9 +46,9 @@
 
 **维护者已选定方向：** 现在采用私有执行引擎布局，先于真实模型接入及新的执行机制。这启用[提案 0002](../proposals/0002-package-architecture.md) 已考虑的可选 `internal/execution` 边界；已接受的共享领域模型与聚焦接口包架构保持不变。
 
-当前根包同时包含公共 API 和完整的单 Run 实现。隔离后者，使未来 Context、Checkpoint、Resume 和执行控制演进时不会使公共入口不断膨胀。这是保持行为不变的重构，不是新增 Runtime 门面或重新设计执行循环。
+**实施记录：** [Issue #26](https://github.com/rynvaro/axiom/issues/26)、[PR #27](https://github.com/rynvaro/axiom/pull/27)，代码修订 `01ff60c`。单 Run 实现已从根包提取，使未来 Context、Checkpoint、Resume 和执行控制演进时不会使公共入口不断膨胀。本次重构保持行为不变，不引入 Runtime 门面或重新设计执行循环。
 
-目标职责布局（文件名仅为示意，不要求创建空文件）：
+实际职责布局（除共享判断机制的测试外，省略测试文件）：
 
 ```text
 axiom/
@@ -56,14 +56,18 @@ axiom/
 ├── kernel.go              # Kernel 公共 API
 ├── run_handle.go          # 唯一公共 RunHandle
 ├── internal/
-│   └── execution/
-│       ├── run.go         # 执行循环
-│       ├── run_state.go   # 状态与提交机制
-│       ├── run_handle.go  # 具体 Handle 实现
-│       ├── run_model.go   # 模型交互与请求组装
-│       ├── run_tool.go    # 工具执行
-│       ├── run_events.go  # 事件生成
-│       └── run_terminal.go # 终态与异常结果
+│   ├── execution/
+│   │   ├── admission.go      # 准入与启动
+│   │   ├── run.go            # 执行循环
+│   │   ├── run_state.go      # 状态与提交机制
+│   │   ├── run_handle.go     # 具体 Handle 实现
+│   │   ├── run_model.go      # 模型交互与请求组装
+│   │   ├── run_tool.go       # 工具执行
+│   │   ├── run_events.go     # 事件生成
+│   │   └── run_terminal.go   # 终态与异常结果
+│   └── nilcheck/          # 共享 typed-nil 判断
+│       ├── nilcheck.go
+│       └── nilcheck_test.go
 ├── domain/
 ├── model/
 ├── tool/
@@ -72,12 +76,14 @@ axiom/
 └── examples/
 ```
 
-两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树用于展示实现职责，省略了测试文件；测试仍按其验证的边界组织。
+两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树展示实现职责。公共行为测试仍位于根包 `package axiom_test`；无需进行可选的测试辅助代码拆分。`start_error_mapping_test.go` 覆盖迁移后的宿主错误映射边界；现有 Calculator 源码保持不变。
+
+根包校验注入依赖，每个 Kernel 构造一次 `execution.Engine`。`Engine.Start` 拥有内聚的准入及启动流程，并返回具体 Handle；根包负责 Start 与 GetRun 面向宿主的错误映射。引擎持有依赖而非共享 Run 状态。仅依赖标准库的 `internal/nilcheck` 叶子包统一构造函数、准入时 Executor、Model Stream 及工具注册的 typed-nil 判断；各调用方保留自己的校验与错误语义。
 
 范围与约束：
 - 根包 `axiom` 保留 `Kernel`、`NewKernel`、`Start`、`GetRun` 与唯一的公共 `RunHandle` 接口。保持现有签名、导入路径、返回错误和行为契约。消费者不应需要导入 `internal/execution`。
 - 将内聚的执行状态、模型/工具循环、请求组装、事件生成、提交/终止处理和具体 RunHandle 实现移入私有引擎。统一审视 Run 接纳、预准备工具绑定、Session 占用及依赖所有权；不要机械移动文件或仅为跨包协作暴露可变内部状态。
-- 强制无环依赖：根包 → internal/execution → domain 与聚焦接口包；根包也可直接依赖接口包。私有引擎不得导入根包、具体适配器或未来上层模块。其具体 Handle 可以通过 Go 结构化接口满足根包接口；不重复定义公共契约，也不通过别名掩盖循环依赖。
+- 强制无环依赖：根包 → internal/execution → domain 与聚焦接口包；根包也可直接依赖接口包。根包、执行引擎与工具注册可导入仅依赖标准库的 `internal/nilcheck` 叶子包。私有引擎不得导入根包、具体适配器或未来上层模块。其具体 Handle 可以通过 Go 结构化接口满足根包接口；不重复定义公共契约，也不通过别名掩盖循环依赖。
 - 保留外部包行为测试（`package axiom_test`），以公共 API 测试作为权威验证。只有确实需要验证私有不变量时才移动或新增内部测试。如需整理共享测试辅助代码，按 Model/Tool/Store/辅助函数职责拆分，不引入公共测试 API 或删减覆盖。
 - 不将供应商适配器、新生命周期状态、恢复实现、新依赖或无关清理混入迁移。不拆分 Module，不仅为外观整齐迁移包。
 
@@ -85,6 +91,7 @@ axiom/
 - 实施前在专项 Issue/PR 中审查精确的迁移边界与依赖图，以现有提案 0002 决策为依据。如果详细设计需要新的公共契约或超出该提案的实质边界变更，先审查专项 Proposal。
 - 使用 `go list -deps ./...` 验证导入图，在实际修订上使用受支持的 Go 版本执行规定的 gofmt/vet/build/test/race 检查。保留现有行为覆盖和回归用例，尤其是接纳原子性、状态转换、限制、工具关联、失败历史发布、取消、事件顺序/溢出及终态提交失败。正常运行现有 Calculator 示例，并在依赖缓存就绪后离线运行；报告实际结果与限制。
 - 检查两份根 README，尤其是 **Quick Start（快速开始）**、核心 API、Usage/架构图以及开发/目录布局。兼容时保持 Quick Start 的公共集成流程与 import 不变；仅在重构实际影响时同步修改代码片段、说明或图。核对关联示例源码与运行说明，并同步更新涉及实现归属的中英文架构、执行规范和包文档。不能仅因实现文件移动就宣称公共 API 变化。
+- 验证证据：PR #27 报告 `01ff60c` 在 Go 1.26.11 与 1.27.4 上通过 gofmt/vet/test/race/build（209 个顶层测试，含子测试共 391 个，零失败），正常及依赖缓存就绪后的 Calculator 离线运行通过。本次文档更新未独立重新执行这些检查。逻辑架构图、公共 API 示例及行为契约保持不变；仅同步实际包归属与规划、工程记录所影响的文档。
 - 完成标准是经审查、已合并、可独立使用的 Kernel，保持原有可观察执行语义，并具备清晰的私有执行引擎边界。迁移后推进 A1 和 A2；不意味着发布版本或授权其他未来功能。
 
 ### A1. OpenAI-compatible Model Adapter（依赖 A0）
@@ -169,13 +176,13 @@ Kernel 拥有合法转换和 Resume 语义；可复用的外部协调器可以�
 | --- | --- | --- |
 | 整体方向 | 以内核为基础的可组合 Runtime；Kernel 可独立使用。 | 最终 Go Module/仓库组织、可选门面。 |
 | 近期范围 | 完善 Kernel 机制，使用必要的适配器/示例验证。 | 各新功能与版本的详细范围。 |
-| 执行引擎布局 | 维护者选择私有执行引擎布局，先迁移至 internal/execution，根包保留公共 API。 | 详细迁移边界、内部协作与文件划分。 |
+| 执行引擎布局 | PR #27 的 A0 实现：私有 `internal/execution`、根包公共 API、共享 `internal/nilcheck`；错误映射留在根包。 | A0 设计无未决问题；文档审查与合并仍是完成门槛。 |
 | 模型适配器 | 统一接口已在 Kernel；具体实现在外。 | 首个适配器协议细节、SDK/依赖、打包。 |
 | 记忆/上下文 | Kernel 拥有历史与必要通用扩展机制；策略外置。 | 现有包装是否足够、精确的安全处理契约。 |
 | 恢复 | 正确 Resume/所有权/状态转换需要 Kernel/Store 原语；协调外置。 | 恢复契约、后端语义、不确定副作用。 |
 | 编排 | 在单 Run Kernel 外。 | 后续独立规划。 |
 
-**下次讨论：** 先审查本规划，明确 A0 迁移任务的边界及验收，再通过独立 Issue/PR 实施。A0 合并后推进 A1/A2，并识别最小必要的 Context 与持久化状态提案。排序是当前工作优先级，不是立即实施所有阶段的许可。
+**下次讨论：** 完成 A0 文档审查并合并 PR #27。A0 合并后推进 A1/A2，并识别最小必要的 Context 与持久化状态提案。排序是当前工作优先级，不是立即实施所有阶段的许可。
 
 ## 7. 维护流程
 

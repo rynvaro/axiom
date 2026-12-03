@@ -4,7 +4,7 @@ These rules apply to humans and coding agents throughout this repository. Englis
 
 ## Before changing anything
 
-Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout follows the accepted proposal 0002 (docs/proposals/0002-package-architecture.md): domain, store, model, tool, event, and the root axiom package. Review public package boundaries before changing them. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
+Read [architecture](docs/architecture.md), [execution specification](docs/spec.md) and [roadmap](docs/roadmap.md). Check the assigned issue and actual repository state. Axiom uses Apache-2.0. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the issue/branch/PR workflow. Follow the accepted [Go engineering decision](docs/decisions/0001-go.md). Source/package layout follows the accepted proposal 0002 (docs/proposals/0002-package-architecture.md) and the [implemented package boundaries](docs/architecture.md#2-layers-and-dependency-direction): domain, store, model, tool, event, the root axiom package, and the private internal/execution and internal/nilcheck packages. Review public package boundaries before changing them. Do not create source/build files outside an authorized implementation issue. Do not change the license or publish releases without maintainer approval.
 
 ## Engineering principles
 
@@ -16,6 +16,8 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 - Keep Axiom an independent, embeddable execution kernel. No business logic, UI, HTTP/SSE server, MCP client, RAG, memory database or multi-agent scheduler in core.
 - Kernel owns its contracts; concrete adapters depend on them. The application composes dependencies. Avoid circular dependencies.
+- Root `axiom` owns the public Kernel API and canonical RunHandle interface, dependency composition and host-facing error mapping. Keep cohesive Run admission and execution mechanisms in `internal/execution`; it must not import root or concrete adapters. Root and execution may import the focused public domain and ports; `domain` imports only the standard library. Do not duplicate public interfaces or expose mutable execution state merely to bridge packages.
+- `internal/nilcheck` is a standard-library-only leaf for typed-nil detection shared by root, execution and tool registration. Keep validation and error policy with each caller. Do not turn this leaf into a general-purpose utils/common package. Examples model external consumers and must use only public packages, not private execution or helper packages.
 - Prefer mechanisms over policies. Add a kernel primitive only when an actual use case cannot be handled externally through existing boundaries.
 - Avoid speculative interfaces, dynamic plugins, global mutable state and unnecessary dependencies.
 - Treat models and tools as untrusted. Validate complete tool calls; reject unregistered/disallowed tools. Do not grant implicit execution authority or log secrets.
@@ -42,7 +44,7 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 1. Work on one scoped issue. Check its dependencies and claim it before starting. Create a separate branch (or worktree), identify affected contracts and expected behavior. All changes must go through a pull request after this policy is adopted; do not push directly to main.
 2. If a public contract or architecture boundary changes, propose the design update before implementing it.
-3. Write deterministic tests with fake model/tool dependencies; no API keys or live network required for unit tests.
+3. Write deterministic tests with fake model/tool dependencies; no API keys or live network required for unit tests. Keep public behavioral tests at root in `package axiom_test`; organize tests by the boundary they verify, not the location of implementation files. Add internal tests for genuinely private invariants and shared mechanisms where useful.
 4. Make the smallest coherent change. Run the required Go verification commands in the engineering decision once the project is initialized.
 5. Update both documentation languages for changed behavior according to the bilingual documentation rules. Mark planned versus implemented features accurately.
 6. Open a PR referencing the issue (use `Closes #N` only when the PR fully resolves it); summarize changes, tests actually run, limitations and compatibility impact. Do not self-merge without maintainer authorization, merge unrelated changes or silently expand scope. The maintainer reviews the PR and local verification evidence before merging.
