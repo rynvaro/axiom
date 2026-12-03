@@ -139,7 +139,7 @@ Closing the event stream, cancelling a read or overflowing the event buffer does
 | `handle.Ref()` | Return the Run identity (SessionID and RunID). |
 | `kernel.GetRun(ctx, ref)` | Inspect the last successfully committed Store snapshot. |
 
-See the [execution specification](docs/spec.md) for lifecycle, context, event and failure contracts. The API is pre-v1 and unreleased; no published tag or real model provider adapter is included yet.
+See the [execution specification](docs/spec.md) for lifecycle, context, event and failure contracts. The API is pre-v1 and unreleased; no published tag is included yet. The first real model provider adapter, OpenAI-compatible Chat Completions, is included in [`adapters/openai`](adapters/openai/).
 
 ## Design principles
 
@@ -167,6 +167,7 @@ Arrows indicate runtime interaction, not package import direction. Adapters impl
 | Context and state | Basic ordered history, in-memory state |
 | Events | Ordered run, model, tool and message events |
 | Verification | Fake model/tool tests and a minimal runnable example |
+| OpenAI adapter | Chat Completions streaming model adapter (`adapters/openai`) |
 
 MCP, RAG, persistent memory, semantic compression, durable recovery, approval policy, distributed scheduling, multi-agent orchestration, HTTP/SSE servers and UI are outside the initial kernel scope. Some may later require generic kernel mechanisms; their concrete implementations remain optional.
 
@@ -189,7 +190,7 @@ The kernel is implemented in Go (minimum Go 1.26) as module `github.com/rynvaro/
 
 ### Layout
 
-The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope; `store.TerminalHistory` is the shared terminal-publication rule, and `store/memory` is the in-memory adapter), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason; deterministic scripted fake for tests in model_fake_test.go), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant, StaticRegistry, strict Draft 2020-12 subset validation with compile-once Prepare/PreparedValidator, backed by santhosh-tekuri/jsonschema/v6), `event` (the Run event stream: Stream/Event/Type, stream sentinels, bounded in-process RunStream), and the root `axiom` package (public Kernel API, Start, GetRun and the canonical RunHandle interface). The private single-Run engine, including admission and the concrete handle, lives in `internal/execution`. `internal/nilcheck` is a narrowly scoped, standard-library-only typed-nil predicate shared by root, execution and tool registration. Adapters depend on the public contracts; the kernel never imports concrete adapter packages, and examples use only public packages. See [Architecture](docs/architecture.md#2-layers-and-dependency-direction) for package boundaries. Do not add speculative packages.
+The library is organized into the packages decided in [proposal 0002](docs/proposals/0002-package-architecture.md): `domain` (shared execution vocabulary — identity, configuration, transcript, lifecycle, usage, errors, validation, copy helpers; standard library only), `store` (the persistence port: Store interface and Commit envelope; `store.TerminalHistory` is the shared terminal-publication rule, and `store/memory` is the in-memory adapter), `model` (the model port: Model/Stream interfaces, Request/Event/FinishReason; deterministic scripted fake for tests in model_fake_test.go), `tool` (the tool port: Registry/Executor interfaces, ErrToolInvariant, StaticRegistry, strict Draft 2020-12 subset validation with compile-once Prepare/PreparedValidator, backed by santhosh-tekuri/jsonschema/v6), `event` (the Run event stream: Stream/Event/Type, stream sentinels, bounded in-process RunStream), and the root `axiom` package (public Kernel API, Start, GetRun and the canonical RunHandle interface). The private single-Run engine, including admission and the concrete handle, lives in `internal/execution`. `internal/nilcheck` is a narrowly scoped, standard-library-only typed-nil predicate shared by root, execution and tool registration. Adapters depend on the public contracts; the kernel never imports concrete adapter packages, and examples use only public packages. The first concrete adapter is `adapters/openai`, an OpenAI-compatible Chat Completions adapter for the model port. See [Architecture](docs/architecture.md#2-layers-and-dependency-direction) for package boundaries. Do not add speculative packages.
 
 ### Local verification
 
