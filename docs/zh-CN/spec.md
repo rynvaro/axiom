@@ -88,9 +88,9 @@ Running 各阶段均可通过外层边进入失败/取消。终态互斥且不�
 1. 校验配置，独占 Session，快照限制，记录输入与初始 Run。
 2. 由指令、有序消息、允许的工具 Schema 构造模型请求。合成的系统消息只为本次请求由冻结的 Run 配置生成；已发布的失败通知按发布顺序传给模型，作为明确标注的内核来源、非特权运行时数据，至少包含此前 Run 的完整 Ref、终态、安全的错误码与错误信息、时间锚点和未完成批次警告。
 3. 每次模型/工具调用（含失败和无效尝试）计一步；调用前检查截止时间、取消、剩余步数。默认不重试。
-4. 按调用 ID 累积文本及工具参数片段；不执行不完整参数。适配器将厂商索引映射为稳定 ID。适配器把厂商的完成原因归一化为 stop、tool_calls、length 或 content_filter 之一；无法识别的原因属于协议错误，绝不能当作成功停止。
-5. 完整响应有效后提交助手消息。无工具调用则提交最终 Completed；否则按声明顺序处理，每个调用生成一个关联结果，再调用模型。无文本也无工具调用的 stop 响应属于协议错误，不是空的最终消息。引擎拒绝标准化的模型响应时（例如重复调用 ID 或空助手响应），失败属于协议错误；invalid_input 只保留给宿主输入与配置，不用于转发模型响应。length 或 content_filter 属于未成功完成：Run 以模型错误失败，有效 Usage 只计一次，模型步骤失败，不提交残缺消息，不执行工具，不发出 model.completed 或 message.completed 事件。未成功完成时非法的 Usage 属于协议错误；此前已记录的有效累计保持不变，Run 取消与截止时间的既有优先级不变。
-6. 校验工具注册、允许列表、Schema 和限制。Schema 校验对每个已解析的允许定义都是强制的，包括宿主提供注册表中的定义。未知/禁用工具、错误参数不执行，作为结构化错误结果返回；普通工具失败也可交给模型。重复调用 ID 等非法响应结构属于致命协议错误。工具 Schema 使用 JSON Schema Draft 2020-12 子集：只支持 type（单个字符串）、properties、required、additionalProperties（布尔或 Schema；缺省表示允许）、items、enum、description；拒绝 $ref、组合、条件、format 关键字、布尔 Schema（additionalProperties 除外）、远程引用、非法 JSON、尾随内容和重复对象键。不得自动重放有副作用的工具。
+4. 按调用 ID 累积文本及工具参数片段；不执行不完整参数。适配器将厂商索引映射为稳定 ID。每个 tool_call_start 事件携带 Ordinal，即该调用在一次模型调用内的零基逻辑位置。适配器把厂商声明的位置（例如 OpenAI 的索引）映射为 Ordinal；没有独立声明位置的协议，由适配器显式按声明顺序赋值。CallID 仍是分片关联标识。流的到达顺序不决定执行顺序。适配器把厂商的完成原因归一化为 stop、tool_calls、length 或 content_filter 之一；无法识别的原因属于协议错误，绝不能当作成功停止。
+5. 完整响应有效后提交助手消息。无工具调用则提交最终 Completed；否则按声明顺序处理，每个调用生成一个关联结果，再调用模型。声明顺序即 Ordinal 升序。成功的 tool_calls 完成要求已声明调用的 Ordinal 构成唯一的稠密集 0..n-1：负数 Ordinal、不同调用重复 Ordinal、完成时缺失或越界的 Ordinal 都属于协议错误；不执行工具，不提交残缺助手消息。未成功的 length 或 content_filter 完成不要求稠密集。无文本也无工具调用的 stop 响应属于协议错误，不是空的最终消息。引擎拒绝标准化的模型响应时（例如重复调用 ID 或空助手响应），失败属于协议错误；invalid_input 只保留给宿主输入与配置，不用于转发模型响应。length 或 content_filter 属于未成功完成：Run 以模型错误失败，有效 Usage 只计一次，模型步骤失败，不提交残缺消息，不执行工具，不发出 model.completed 或 message.completed 事件。未成功完成时非法的 Usage 属于协议错误；此前已记录的有效累计保持不变，Run 取消与截止时间的既有优先级不变。
+6. 校验工具注册、允许列表、Schema 和限制。Schema 校验对每个已解析的允许定义都是强制的，包括宿主提供注册表中的定义。未知/禁用工具、错误参数不执行，作为结构化错误结果返回；普通工具失败也可交给模型。重复调用 ID、无效工具调用 Ordinal 等非法响应结构属于致命协议错误。工具 Schema 使用 JSON Schema Draft 2020-12 子集：只支持 type（单个字符串）、properties、required、additionalProperties（布尔或 Schema；缺省表示允许）、items、enum、description；拒绝 $ref、组合、条件、format 关键字、布尔 Schema（additionalProperties 除外）、远程引用、非法 JSON、尾随内容和重复对象键。不得自动重放有副作用的工具。
 7. 提交工具结果，重新构造上下文。致命模型/存储/协议错误或限制耗尽进入 Failed；接受取消后不启动新工作，通知活跃依赖。始终释放 Session 独占权，但终态清理失败时除外，此时 Session 保持不可用，直到宿主介入（见第 3 节）。
 
 工具执行器错误的映射顺序如下：(1) Run 上下文已结束时，Run 超时或取消结果优先，不论执行器返回什么错误；(2) 内核不变量失败，或受信任执行器返回的工具不变量哨兵，属于致命内部错误；(3) 只有单次调用上下文超时，属于工具错误（超时）；(4) 其他任何非空执行器错误都属于工具错误，即使它包装了上下文错误而相关上下文仍有效；(5) 上下文有效且错误为空属于成功。错误时返回的文本被忽略。任何已注册宿主的执行器都可以返回工具不变量哨兵；注册本身就是 v0.0.1 的信任边界，不是额外的特权或信任标记，该哨兵只用于真正的不变量失败，绝不用于普通业务错误。错误结果的工具结果文本为空，安全且关联的失败信息承载错误。
@@ -141,13 +141,13 @@ Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 mes
 
 宿主设置有限最大步数及 Run 超时；可选单调用超时，其有效值受剩余 Run 时间限制。Usage 第一版仅记录，不执行 token/费用预算。取消传给适配器，但不能回滚外部副作用。
 
-错误类别：invalid_input、session_busy、not_found、model_error、protocol_error、tool_rejected、tool_error、limit_exceeded、storage_error、internal_error、cancelled。携带安全错误描述和关联 ID。工具错误可恢复，除非无法维持内核不变量。负数、非法或溢出的 Usage 即使在未成功完成时也属于协议错误；该事件不累计任何非法或部分应用的 Usage。模型适配器用匹配 model.ErrProtocol 的错误报告违反所支持模型响应协议的情况（畸形的线上传输数据、不一致的工具调用身份、未知的 finish reason 或无效的终结帧）。引擎在上下文优先规则之后将其归类为 protocol_error，并使用固定的安全错误描述；在 Next 路径上，真正的提前 EOF 保留其现有的 protocol_error 诊断，且优先于 sentinel。一次调用在得到可用的 completed 事件之前返回非空错误时，计一次、Usage 未知，即使适配器已看到未上报的 usage 帧；此前已记录的有效 Usage 总量与上报调用次数保持不变。不得为此合成 completed 事件。已有 completed 事件的记账保持不变。第一版无自动重试、降级或恢复。
+错误类别：invalid_input、session_busy、not_found、model_error、protocol_error、tool_rejected、tool_error、limit_exceeded、storage_error、internal_error、cancelled。携带安全错误描述和关联 ID。工具错误可恢复，除非无法维持内核不变量。负数、非法或溢出的 Usage 即使在未成功完成时也属于协议错误；该事件不累计任何非法或部分应用的 Usage。模型适配器用匹配 model.ErrProtocol 的错误报告违反所支持模型响应协议的情况（畸形的线上传输数据、不一致的工具调用身份、无效的工具调用 Ordinal、未知的 finish reason 或无效的终结帧）。引擎在上下文优先规则之后将其归类为 protocol_error，并使用固定的安全错误描述；在 Next 路径上，真正的提前 EOF 保留其现有的 protocol_error 诊断，且优先于 sentinel。一次调用在得到可用的 completed 事件之前返回非空错误时，计一次、Usage 未知，即使适配器已看到未上报的 usage 帧；此前已记录的有效 Usage 总量与上报调用次数保持不变。不得为此合成 completed 事件。已有 completed 事件的记账保持不变。第一版无自动重试、降级或恢复。
 
 ## 7. 验收
 
 - 无工具回答、计算器工具后再次调用模型。
-- 多工具顺序执行，未知/非法工具绝不执行。
-- 拼接工具参数后校验；处理非法响应和重复 ID。
+- 多个完整工具调用按声明的 Ordinal 顺序执行；未知/非法工具绝不执行。
+- 拼接工具参数后校验；处理非法响应、重复 ID 与无效 Ordinal。
 - 文本片段有序，区分临时、中间与最终输出。
 - 流中途失败不提交残缺消息。
 - 步数、超时、取消产生唯一终态。

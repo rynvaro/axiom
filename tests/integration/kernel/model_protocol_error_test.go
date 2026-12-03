@@ -80,7 +80,7 @@ func TestModelProtocolErrorFromNext(t *testing.T) {
 			scriptErrorStep(model.ErrProtocol),
 		},
 		"after provisional tool-call fragments": {
-			scriptCallStart("call-1", "calculator"),
+			scriptCallStart("call-1", "calculator", 0),
 			scriptArgsDelta("call-1", `{"a":1}`),
 			scriptErrorStep(model.ErrProtocol),
 		},

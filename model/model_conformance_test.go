@@ -165,10 +165,10 @@ func TestFakeModelTextDeltaBeforeCompleted(t *testing.T) {
 
 func TestFakeModelToolCallFragmentsPreserveIdentityAndOrder(t *testing.T) {
 	fake := newFakeModel([]fakeStep{
-		fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"}),
+		fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0}),
 		fakeEventStep(model.Event{Kind: model.ModelEventToolArgumentsDelta, CallID: "c1", ArgumentsDelta: `{"a": `}),
 		fakeEventStep(model.Event{Kind: model.ModelEventToolArgumentsDelta, CallID: "c1", ArgumentsDelta: `2}`}),
-		fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c2", ToolName: "calculator"}),
+		fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c2", ToolName: "calculator", Ordinal: 1}),
 		fakeEventStep(model.Event{Kind: model.ModelEventToolArgumentsDelta, CallID: "c2", ArgumentsDelta: `{"a": 3}`}),
 		fakeEventStep(model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls}),
 	})
@@ -185,7 +185,8 @@ func TestFakeModelToolCallFragmentsPreserveIdentityAndOrder(t *testing.T) {
 	if len(events) != 6 {
 		t.Fatalf("got %d events, want 6", len(events))
 	}
-	// The declared call order is c1 then c2, and each call's
+	// The declared call order is c1 then c2: c1 announces
+	// ordinal 0 and c2 announces ordinal 1, and each call's
 	// fragments arrive in order with a stable call ID. The fake
 	// emits fragments verbatim; it never assembles or executes them.
 	// Assembly is the Engine's job: concatenating the fragments
@@ -280,13 +281,13 @@ func TestFakeModelMalformedSequences(t *testing.T) {
 		{
 			"duplicate call ID in two starts",
 			[]fakeStep{
-				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"}),
-				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"}),
+				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0}),
+				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0}),
 				fakeEventStep(model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls}),
 			},
 			[]model.Event{
-				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"},
-				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"},
+				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0},
+				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0},
 				{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls},
 			},
 		},
@@ -302,11 +303,11 @@ func TestFakeModelMalformedSequences(t *testing.T) {
 		{
 			"stop completion after tool calls",
 			[]fakeStep{
-				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"}),
+				fakeEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0}),
 				fakeEventStep(model.Event{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop}),
 			},
 			[]model.Event{
-				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator"},
+				{Kind: model.ModelEventToolCallStart, CallID: "c1", ToolName: "calculator", Ordinal: 0},
 				{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonStop},
 			},
 		},

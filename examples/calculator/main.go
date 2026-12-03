@@ -72,7 +72,7 @@ func (m *scriptedModel) Stream(ctx context.Context, req model.Request) (model.St
 	switch round {
 	case 1:
 		return newScriptedStream([]model.Event{
-			{Kind: model.ModelEventToolCallStart, CallID: "call-1", ToolName: "calculator"},
+			{Kind: model.ModelEventToolCallStart, CallID: "call-1", ToolName: "calculator", Ordinal: 0},
 			{Kind: model.ModelEventToolArgumentsDelta, CallID: "call-1", ArgumentsDelta: `{"a":12,"b":30}`},
 			{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls, Usage: &domain.Usage{InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15)}},
 		}), nil

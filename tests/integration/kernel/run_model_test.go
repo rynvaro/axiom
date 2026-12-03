@@ -305,7 +305,7 @@ func TestMalformedModelResponsesAreProtocolErrors(t *testing.T) {
 			scriptCompleted(model.FinishReasonStop, nil),
 		},
 		"stop with tool calls": {
-			scriptCallStart("call-1", "calculator"),
+			scriptCallStart("call-1", "calculator", 0),
 			scriptArgsDelta("call-1", `{"a":1,"b":2}`),
 			scriptCompleted(model.FinishReasonStop, nil),
 		},
@@ -313,8 +313,8 @@ func TestMalformedModelResponsesAreProtocolErrors(t *testing.T) {
 			scriptCompleted(model.FinishReasonToolCalls, nil),
 		},
 		"duplicate call IDs": {
-			scriptCallStart("call-1", "calculator"),
-			scriptCallStart("call-1", "calculator"),
+			scriptCallStart("call-1", "calculator", 0),
+			scriptCallStart("call-1", "calculator", 0),
 			scriptArgsDelta("call-1", `{"a":1,"b":2}`),
 			scriptCompleted(model.FinishReasonToolCalls, nil),
 		},
@@ -330,11 +330,11 @@ func TestMalformedModelResponsesAreProtocolErrors(t *testing.T) {
 			scriptTextDelta("partial"),
 		},
 		"empty call ID": {
-			scriptCallStart("", "calculator"),
+			scriptCallStart("", "calculator", 0),
 			scriptCompleted(model.FinishReasonToolCalls, nil),
 		},
 		"empty tool name": {
-			scriptCallStart("call-1", ""),
+			scriptCallStart("call-1", "", 0),
 			scriptCompleted(model.FinishReasonToolCalls, nil),
 		},
 	}
