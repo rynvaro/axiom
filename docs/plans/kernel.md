@@ -28,20 +28,64 @@ Priorities express current judgment, not version commitments or dates. A candida
 
 | Priority | Workstream | Boundary | Next decision / evidence |
 | --- | --- | --- | --- |
-| P0 / 1 | Real model adapter | Outside Kernel; required validation companion | OpenAI-compatible streaming adapter using existing Model/Stream contracts. |
-| P0 / 2 | Real execution validation | Example / consumer outside Kernel | Multi-turn chat, incremental output and actual tool calls through one Kernel. |
-| P0 / 3 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
-| P0 / 4 | Durable state and recovery design | Kernel + Store contract; backend outside Kernel | Define persistence, safe checkpoints, ownership, interruption and uncertain effects together before selecting implementation steps. |
-| P1 / 5 | Persistent Store implementation | Concrete backend outside Kernel | Validate required atomicity and durable state with a minimal local backend, e.g. SQLite, after the relevant contract decision. |
-| P1 / 6 | Safe execution recovery | Kernel primitives + external recovery coordination | Checkpoint / resume, ownership and reconciliation, with explicit recovery limits. |
-| P1 / 7 | Execution control | Kernel primitives, external policies | Pause/resume and approval boundaries; attempt/retry semantics and budgets. Coordinate with recovery design. |
+| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Adopt the selected layout; preserve behavior and API before real-model integration. |
+| P0 / 2 | Real model adapter | Outside Kernel; required validation companion | OpenAI-compatible streaming adapter using existing Model/Stream contracts. |
+| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Multi-turn chat, incremental output and actual tool calls through one Kernel. |
+| P0 / 4 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
+| P0 / 5 | Durable state and recovery design | Kernel + Store contract; backend outside Kernel | Define persistence, safe checkpoints, ownership, interruption and uncertain effects together before selecting implementation steps. |
+| P1 / 6 | Persistent Store implementation | Concrete backend outside Kernel | Validate required atomicity and durable state with a minimal local backend, e.g. SQLite, after the relevant contract decision. |
+| P1 / 7 | Safe execution recovery | Kernel primitives + external recovery coordination | Checkpoint / resume, ownership and reconciliation, with explicit recovery limits. |
+| P1 / 8 | Execution control | Kernel primitives, external policies | Pause/resume and approval boundaries; attempt/retry semantics and budgets. Coordinate with recovery design. |
 | P2 / candidate | Advanced execution | Kernel only where justified | Token budgets, parallel tools, event replay, observation extensions, structured inputs/outputs. |
 
 Context and durable-execution design can be discussed independently after the real-model validation identifies gaps. Durable Store, checkpoint, ownership and resume are related decisions, not unrelated feature checkboxes. Do not ship a partial recovery mechanism as a durable-execution guarantee.
 
 ## 3. Stage A — real integration and context
 
-### A1. OpenAI-compatible Model Adapter (first implementation candidate)
+### A0. Extract the private execution engine (first task, P0)
+
+**Direction selected by the maintainer:** adopt the private-engine layout (Alternative B in the recent root-layout discussion, not Alternative B of proposal 0002) now, before real-model integration or new execution mechanisms. This activates the optional `internal/execution` boundary already contemplated by [proposal 0002](../proposals/0002-package-architecture.md); the accepted shared-domain and focused-port architecture remains intact.
+
+The root package currently contains public API and the complete single-Run implementation. Isolate the latter so future Context, Checkpoint, Resume and execution-control changes can evolve without crowding the public entry point. This is a behavior-preserving refactor, not a new runtime facade or a redesign of the execution loop.
+
+Target responsibility layout (filenames illustrative, not a requirement to create empty files):
+
+```text
+axiom/
+├── axiom.go
+├── kernel.go              # Public Kernel API
+├── run_handle.go          # Canonical public RunHandle
+├── internal/
+│   └── execution/
+│       ├── run.go         # Execution loop
+│       ├── run_state.go   # State and commit mechanics
+│       ├── run_handle.go  # Concrete handle implementation
+│       ├── run_model.go   # Model interaction and request assembly
+│       ├── run_tool.go    # Tool execution
+│       ├── run_events.go  # Event production
+│       └── run_terminal.go # Terminal and exceptional outcomes
+├── domain/
+├── model/
+├── tool/
+├── event/
+├── store/
+└── examples/
+```
+
+Scope and constraints:
+- Root `axiom` retains `Kernel`, `NewKernel`, `Start`, `GetRun` and the single canonical `RunHandle` interface. Preserve their existing signatures, import paths, returned errors and behavioral contracts. No consumer should need to import `internal/execution`.
+- Move cohesive execution state, model/tool loop, request assembly, event production, commit/terminal handling and concrete RunHandle implementation into the private engine. Review admission, prepared tool bindings, Session reservation and dependency ownership together; do not mechanically move files or expose mutable internal state just to bridge packages.
+- Enforce acyclic dependencies: root → internal/execution → domain and focused ports; root may also depend on the ports directly. The private engine must not import root, concrete adapters or future higher-level modules. Its concrete handle can satisfy the root interface structurally; no duplicate public contracts or aliases to disguise cycles.
+- Preserve external-package behavioral tests (`package axiom_test`); keep tests against the public API authoritative. Move or add internal tests only where a real private invariant needs them. If shared test fixtures need organization, split by Model/Tool/Store/helper responsibility without making a public test API or deleting coverage.
+- Do not mix provider adapters, new lifecycle states, recovery implementation, new dependencies or unrelated cleanup into this migration. No module split, no package relocation solely for appearance.
+
+Acceptance and documentation:
+- Review the exact migration boundary and dependency graph in the scoped Issue/PR before implementation; use the existing proposal 0002 decision as the basis. If the detailed design requires a new public contract or a substantive boundary change beyond that proposal, review a focused Proposal first.
+- Confirm the import graph with `go list -deps ./...`, and run the required gofmt/vet/build/test/race checks on the actual revision with supported Go versions. Preserve existing behavioral coverage and regression cases, especially admission atomicity, state transitions, limits, tool correlation, failure-history publication, cancellation, event ordering/overflow and terminal commit failures. Run the existing Calculator example normally and with cached dependencies offline; report actual results and limitations.
+- Review both root READMEs, especially **Quick Start**, Core API, Usage/architecture diagrams and Development/Layout. Keep the Quick Start public integration flow and imports unchanged if compatible; update code snippets, explanations or diagrams where the refactor actually affects them. Verify linked example source and run instructions, and update bilingual architecture/specification/package documentation where implementation ownership is described. Do not claim a changed public API merely because implementation files moved.
+- Completion means a reviewed, merged, independently usable Kernel with the same observable execution semantics and a clean private-engine boundary. A1 and A2 proceed after this migration; no release publication or future feature authorization is implied.
+
+### A1. OpenAI-compatible Model Adapter (after A0)
 
 The Kernel already owns `model.Model`, `model.Stream` and normalized requests/events. Keep provider-specific logic outside the root engine. Prefer one compatible protocol implementation first, not an adapter for every model name. Validate actual compatibility rather than assuming every compatible provider behaves identically.
 
@@ -123,12 +167,13 @@ Do not implement Manager, Planner, DAG, Scheduler, Worker Pool, multi-Agent coor
 | --- | --- | --- |
 | Overall direction | Kernel-first composable runtime; Kernel remains independently usable. | Final Go module/repository organization, optional facade. |
 | Immediate scope | Finish the Kernel mechanisms and validate with necessary adapters/examples. | Detailed scope of each new feature and version. |
+| Execution engine layout | Maintainer selected private internal/execution first; root retains public API. | Exact migration boundary, internal collaboration and file organization. |
 | Model adapters | Unified interface is already in Kernel; concrete implementations stay outside it. | First adapter protocol details, SDK/dependencies, packaging. |
 | Memory/context | Kernel owns history and necessary generic extension mechanisms; policies outside. | Whether existing wrappers suffice and precise safe processing contract. |
 | Recovery | Correct resume/ownership/state transitions require Kernel/Store primitives; coordination outside. | Recovery contract, backend semantics, uncertain side effects. |
 | Orchestration | Outside single-Run Kernel. | Later independent planning. |
 
-**Next discussion:** review this plan first, then focus on A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
+**Next discussion:** review this plan and define the A0 migration scope and acceptance criteria, then implement through a separate Issue/PR. After A0 is merged, proceed with A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
 
 ## 7. Maintenance workflow
 
