@@ -203,6 +203,8 @@ go test -race ./...
 go build ./...
 ```
 
+Focused runs: `go test ./tests/integration/...` runs the public Kernel behavioral suite, and `go test . ./domain ./model ./tool ./event ./store/... ./internal/...` runs the package-local unit/component tests (a bare `go test` at root runs only the import smoke test).
+
 See the roadmap for implementation order.
 
 ## License

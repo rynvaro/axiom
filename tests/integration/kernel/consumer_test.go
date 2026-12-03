@@ -4,7 +4,7 @@
 // (model.Model, tool.Registry/Executor, store.Store, event.Stream,
 // axiom.RunHandle) using only the public API. The adapters here are
 // minimal fakes; the real adapters arrive with issues #5-#9.
-package axiom_test
+package kernel_test
 
 import (
 	"context"

@@ -4,7 +4,7 @@
 // event stream or cancelling a read never cancels the Run, deltas
 // arrive while the Run is still in flight, and the snapshots and
 // event payloads a consumer receives are independently owned.
-package axiom_test
+package kernel_test
 
 import (
 	"context"

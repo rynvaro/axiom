@@ -76,7 +76,7 @@ axiom/
 └── examples/
 ```
 
-两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树展示实现职责。公共行为测试仍位于根包 `package axiom_test`；无需进行可选的测试辅助代码拆分。`start_error_mapping_test.go` 覆盖迁移后的宿主错误映射边界；现有 Calculator 源码保持不变。
+两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树展示实现职责。A0 把公共行为测试保留在根包 `package axiom_test`，未拆分测试辅助代码。后续 Issue #28 将该测试套件移至 `tests/integration/kernel/`（`package kernel_test`），并按 Model/Tool/Store/辅助函数职责拆分共享辅助代码；根包仅保留 `axiom_test.go` 导入冒烟测试。`start_error_mapping_test.go` 覆盖迁移后的宿主错误映射边界；现有 Calculator 源码保持不变。
 
 根包校验注入依赖，每个 Kernel 构造一次 `execution.Engine`。`Engine.Start` 拥有内聚的准入及启动流程，并返回具体 Handle；根包负责 Start 与 GetRun 面向宿主的错误映射。引擎持有依赖而非共享 Run 状态。仅依赖标准库的 `internal/nilcheck` 叶子包统一构造函数、准入时 Executor、Model Stream 及工具注册的 typed-nil 判断；各调用方保留自己的校验与错误语义。
 
@@ -84,7 +84,7 @@ axiom/
 - 根包 `axiom` 保留 `Kernel`、`NewKernel`、`Start`、`GetRun` 与唯一的公共 `RunHandle` 接口。保持现有签名、导入路径、返回错误和行为契约。消费者不应需要导入 `internal/execution`。
 - 将内聚的执行状态、模型/工具循环、请求组装、事件生成、提交/终止处理和具体 RunHandle 实现移入私有引擎。统一审视 Run 接纳、预准备工具绑定、Session 占用及依赖所有权；不要机械移动文件或仅为跨包协作暴露可变内部状态。
 - 强制无环依赖：根包 → internal/execution → domain 与聚焦接口包；根包也可直接依赖接口包。根包、执行引擎与工具注册可导入仅依赖标准库的 `internal/nilcheck` 叶子包。私有引擎不得导入根包、具体适配器或未来上层模块。其具体 Handle 可以通过 Go 结构化接口满足根包接口；不重复定义公共契约，也不通过别名掩盖循环依赖。
-- 保留外部包行为测试（`package axiom_test`），以公共 API 测试作为权威验证。只有确实需要验证私有不变量时才移动或新增内部测试。如需整理共享测试辅助代码，按 Model/Tool/Store/辅助函数职责拆分，不引入公共测试 API 或删减覆盖。
+- 保留针对公共 API 的外部包行为测试作为权威验证；A0 将其保留在根包 `package axiom_test`，后续 #28 将其移至 `tests/integration/kernel/`（`package kernel_test`），共享测试辅助代码已按 Model/Tool/Store/辅助函数职责拆分。只有确实需要验证私有不变量时才移动或新增内部测试。不引入公共测试 API，不删减覆盖。
 - 不将供应商适配器、新生命周期状态、恢复实现、新依赖或无关清理混入迁移。不拆分 Module，不仅为外观整齐迁移包。
 
 验收与文档：
