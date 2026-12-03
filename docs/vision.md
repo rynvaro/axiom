@@ -16,28 +16,9 @@ A developer should be able to use only the Kernel or compose additional modules 
 
 The following diagram shows responsibility boundaries, not mandatory execution stages or a concrete Go package layout. Everything other than the existing Kernel and its current adapters is a future direction.
 
-```mermaid
-flowchart TB
-    APP["Applications — KubeCause / RDMA Agent / others"]
-    subgraph AX["Axiom ecosystem — logical responsibility boundaries"]
-        API["Runtime API / Composition (optional)"]
-        ORCH["Orchestration (optional)<br/>Manager / Planner / DAG / Scheduler / Workers"]
-        EXT["Reusable runtime extensions (optional)<br/>Context policies / Memory / Recovery coordination"]
-        CORE["Execution Kernel<br/>Run / Session / Model & Tool contracts / State / Events / Control"]
-        AD["Adapters / Backends<br/>Model providers / MCP / Storage"]
-    end
-    APP --> API
-    APP --> CORE
-    API --> ORCH
-    API --> EXT
-    API --> CORE
-    API --> AD
-    ORCH --> CORE
-    EXT --> CORE
-    AD -. implements kernel-owned ports .-> CORE
-```
+![Axiom long-term target architecture](assets/diagrams/vision.svg)
 
-Arrows describe logical composition and use; they are not a package-level import graph. In particular, adapters can depend on the port packages without importing the root engine. The Kernel must not import concrete adapters or higher-level runtime modules. A host can assemble the Kernel directly with selected adapters, without the Runtime API or Orchestration.
+The diagram groups logical responsibilities, not a mandatory call chain, import graph or final repository layout. The named providers and backends are examples of future integrations, not implementation claims. In particular, adapters can depend on the port packages without importing the root engine. The Kernel must not import concrete adapters or higher-level runtime modules. A host can assemble the Kernel directly with selected adapters, without the Runtime API or Orchestration.
 
 | Responsibility | Intended boundary |
 | --- | --- |

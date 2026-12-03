@@ -16,28 +16,9 @@ Axiom 的目标是成为面向 Go 应用的、以内核为基础的可组合 Age
 
 下图展示职责边界，不代表必须经过的执行阶段或具体 Go 包布局。除现有 Kernel 及其当前适配器外，其他均属于未来方向。
 
-```mermaid
-flowchart TB
-    APP["Applications — KubeCause / RDMA Agent / others"]
-    subgraph AX["Axiom ecosystem — logical responsibility boundaries"]
-        API["Runtime API / Composition (optional)"]
-        ORCH["Orchestration (optional)<br/>Manager / Planner / DAG / Scheduler / Workers"]
-        EXT["Reusable runtime extensions (optional)<br/>Context policies / Memory / Recovery coordination"]
-        CORE["Execution Kernel<br/>Run / Session / Model & Tool contracts / State / Events / Control"]
-        AD["Adapters / Backends<br/>Model providers / MCP / Storage"]
-    end
-    APP --> API
-    APP --> CORE
-    API --> ORCH
-    API --> EXT
-    API --> CORE
-    API --> AD
-    ORCH --> CORE
-    EXT --> CORE
-    AD -. implements kernel-owned ports .-> CORE
-```
+![Axiom 长期目标架构](../assets/diagrams/vision.svg)
 
-箭头描述逻辑上的组装与使用关系，并非包级 import 依赖图。特别是适配器可以只依赖接口包，而不导入根包执行引擎。Kernel 不得导入具体适配器或上层 Runtime 模块。宿主可以直接组装 Kernel 和选定的适配器，无需经过 Runtime API 或 Orchestration。
+图中按逻辑职责分组，不代表必经调用链、import 依赖图或最终仓库布局。列出的供应商与后端是未来接入示例，不代表已实现。特别是适配器可以只依赖接口包，而不导入根包执行引擎。Kernel 不得导入具体适配器或上层 Runtime 模块。宿主可以直接组装 Kernel 和选定的适配器，无需经过 Runtime API 或 Orchestration。
 
 | 职责 | 目标边界 |
 | --- | --- |

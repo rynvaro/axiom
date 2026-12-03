@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 546" width="720" height="1092" role="img" aria-labelledby="title desc">
+  <title id="title">Axiom long-term target architecture</title>
+  <desc id="desc">Applications including KubeCause and RDMA Agent compose optional runtime, orchestration, context, memory and recovery modules around an independently usable execution kernel. Concrete adapters implement kernel-owned ports. The diagram shows logical responsibilities, not mandatory layers, package imports or committed repository boundaries.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#8293A6"/></marker>
+  </defs>
+  <rect x="1" y="1" width="358" height="544" rx="10" fill="#F7FAFC" stroke="#D3DDE5"/>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <g fill="#FFFFFF" stroke="#A7B4C3">
+      <rect x="8" y="8" width="108" height="37" rx="6"/>
+      <rect x="126" y="8" width="108" height="37" rx="6"/>
+      <rect x="244" y="8" width="108" height="37" rx="6"/>
+    </g>
+    <g text-anchor="middle" font-size="11" font-weight="600" fill="#24364A">
+      <text x="62" y="30">KubeCause</text>
+      <text x="180" y="30">RDMA Agent</text>
+      <text x="298" y="30">Other Agent</text>
+    </g>
+    <path d="M62 45V55H298V45 M180 45V78" stroke="#8293A6" stroke-width="1.2" fill="none" marker-end="url(#arrow)"/>
+    <text x="188" y="70" font-size="8.5" fill="#54677C">Compose as needed</text>
+    <rect x="7" y="80" width="346" height="434" rx="9" fill="#F3F7FC" stroke="#7395C2" stroke-dasharray="5 3"/>
+    <text x="19" y="100" font-size="13" font-weight="700" fill="#426EAA">Axiom Project</text>
+    <text x="341" y="100" text-anchor="end" font-size="9" font-weight="500" fill="#54677C">Long-term vision</text>
+    <rect x="18" y="112" width="324" height="44" rx="6" fill="#EAF1FA" stroke="#7395C2"/>
+    <text x="180" y="130" text-anchor="middle" font-size="12" font-weight="650" fill="#24364A">Runtime API / Composition</text>
+    <text x="180" y="144" text-anchor="middle" font-size="9.5" fill="#54677C">Optional configuration and assembly</text>
+    <rect x="18" y="168" width="324" height="82" rx="6" fill="#F1EDFA" stroke="#A78BDA"/>
+    <text x="28" y="186" font-size="11" font-weight="650" fill="#7656AE">Orchestration · Optional</text>
+    <g fill="#FAF8FF" stroke="#A78BDA">
+      <rect x="28" y="197" width="69" height="38" rx="4"/>
+      <rect x="106" y="197" width="69" height="38" rx="4"/>
+      <rect x="184" y="197" width="69" height="38" rx="4"/>
+      <rect x="262" y="197" width="70" height="38" rx="4"/>
+    </g>
+    <g font-size="10" text-anchor="middle" fill="#403256">
+      <text x="62.5" y="220">Manager</text>
+      <text x="140.5" y="220">Planner</text>
+      <text x="218.5" y="220">Scheduler</text>
+      <text x="297" y="220">Workers</text>
+    </g>
+    <rect x="18" y="262" width="324" height="88" rx="6" fill="#FCF5E9" stroke="#C49A63"/>
+    <text x="28" y="281" font-size="11" font-weight="650" fill="#9B672B">Reusable Runtime Modules · Optional</text>
+    <g fill="#FFFCF7" stroke="#C49A63">
+      <rect x="28" y="292" width="96" height="45" rx="4"/>
+      <rect x="132" y="292" width="96" height="45" rx="4"/>
+      <rect x="236" y="292" width="96" height="45" rx="4"/>
+    </g>
+    <g font-size="11" font-weight="600" text-anchor="middle" fill="#59432B">
+      <text x="76" y="310">Context</text>
+      <text x="180" y="310">Memory</text>
+      <text x="284" y="310">Recovery</text>
+    </g>
+    <g font-size="9.3" text-anchor="middle" fill="#78634B">
+      <text x="76" y="325">Short-term context</text>
+      <text x="180" y="325">Long-term memory</text>
+      <text x="284" y="325">Coordination</text>
+    </g>
+    <rect x="18" y="362" width="324" height="85" rx="6" fill="#E7F5F2" stroke="#80B4AD"/>
+    <text x="180" y="381" text-anchor="middle" font-size="13" font-weight="650" fill="#168A80">Execution Kernel</text>
+    <g text-anchor="middle" fill="#243E40" font-size="11">
+      <text x="180" y="402">Agent Loop · State Machine · Session</text>
+      <text x="180" y="420">Model · Tool · Event · Execution Control</text>
+    </g>
+    <text x="180" y="435" text-anchor="middle" font-size="9.5" fill="#40726D">Future: Checkpoint / Resume and related primitives</text>
+    <rect x="18" y="459" width="324" height="44" rx="6" fill="#E9EEF4" stroke="#A7B4C3"/>
+    <text x="180" y="477" text-anchor="middle" font-size="11" font-weight="650" fill="#24364A">Adapters / Backends</text>
+    <text x="180" y="492" text-anchor="middle" font-size="9.5" fill="#54677C">OpenAI · MCP · SQLite · Redis · PostgreSQL</text>
+    <text x="180" y="531" text-anchor="middle" font-size="9" fill="#54677C">Kernel usable directly · Optional extensions · Packaging deferred</text>
+  </g>
+</svg>
