@@ -6,11 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/rynvaro/axiom/domain"
 	"github.com/rynvaro/axiom/event"
+	"github.com/rynvaro/axiom/internal/nilcheck"
 	"github.com/rynvaro/axiom/model"
 	"github.com/rynvaro/axiom/store"
 	"github.com/rynvaro/axiom/tool"
@@ -49,42 +49,16 @@ type Kernel struct {
 // first call, after a Run was admitted. There are no functional
 // options in v0.0.1.
 func NewKernel(m model.Model, registry tool.Registry, s store.Store) (*Kernel, error) {
-	if isNilDependency(m) {
+	if nilcheck.IsNil(m) {
 		return nil, errors.New("axiom: NewKernel requires a non-nil Model")
 	}
-	if isNilDependency(registry) {
+	if nilcheck.IsNil(registry) {
 		return nil, errors.New("axiom: NewKernel requires a non-nil Registry")
 	}
-	if isNilDependency(s) {
+	if nilcheck.IsNil(s) {
 		return nil, errors.New("axiom: NewKernel requires a non-nil Store")
 	}
 	return &Kernel{model: m, registry: registry, store: s}, nil
-}
-
-// isNilDependency reports whether v is nil. A plain == nil check
-// catches only a nil interface; a typed-nil value (a nil pointer
-// stored in an interface) would pass it and fail later at the first
-// call, so nil-capable dynamic kinds are checked with reflection,
-// following the same pattern as the tool registry's typed-nil check.
-func isNilDependency(v any) bool {
-	if v == nil {
-		return true
-	}
-	value := reflect.ValueOf(v)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map,
-		reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
-// isNilExecutor reports whether executor is nil, including a
-// typed-nil executor. It mirrors the tool registry's check, applied
-// here to a Registry result instead of a registration.
-func isNilExecutor(executor tool.Executor) bool {
-	return isNilDependency(executor)
 }
 
 // Start validates req, resolves and prepares the agent's allowed
@@ -206,7 +180,7 @@ func (k *Kernel) prepareTools(names []string) ([]preparedTool, []domain.ToolDefi
 		if !ok {
 			return nil, nil, &domain.RunError{Code: domain.ErrorInvalidInput, Message: fmt.Sprintf("axiom: allowed tool %q is not registered", name)}
 		}
-		if isNilExecutor(executor) {
+		if nilcheck.IsNil(executor) {
 			return nil, nil, &domain.RunError{Code: domain.ErrorInvalidInput, Message: fmt.Sprintf("axiom: allowed tool %q has a nil executor", name)}
 		}
 		if def.Name != name {
