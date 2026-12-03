@@ -2,7 +2,7 @@
 
 [Issue #34](https://github.com/rynvaro/axiom/issues/34) · [A1 adapter integration](https://github.com/rynvaro/axiom/issues/30)
 
-**Status: Accepted — implementation pending.** The maintainer accepted the design in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290) following the [PR #35 review](https://github.com/rynvaro/axiom/pull/35#pullrequestreview-6172932408). Implementation requires a separate scoped issue and reviewed PR. This document does not claim that the API already exists.
+**Status: Implemented.** The maintainer accepted the design in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290) following the [PR #35 review](https://github.com/rynvaro/axiom/pull/35#pullrequestreview-6172932408). The scoped implementation in [Issue #36](https://github.com/rynvaro/axiom/issues/36) and [PR #37](https://github.com/rynvaro/axiom/pull/37) adds the sentinel and engine classification described below. A1 adapter integration (#30) remains separate.
 
 ## 1. Context and decision criteria
 
@@ -12,7 +12,7 @@ Evidence baseline: main at `b5fed7e865c1fd6c828a67fd427b1efd3340faff` after A0 (
 
 The objective is one provider-neutral signal that preserves the distinction between a provider/transport failure and a model-protocol violation without forwarding arbitrary adapter diagnostics, adding an event kind, or coupling the Kernel to provider-specific representations.
 
-## 2. Existing contract
+## 2. Contract before implementation
 
 The Model and Stream interfaces already return errors:
 
@@ -87,7 +87,7 @@ The proposed additive sentinel reuses the existing error return, existing catego
 
 ## 5. Implementation scope (only after acceptance)
 
-Create a separate scoped implementation issue/PR. Expected changes are confined to model error declaration and GoDoc, domain.ErrorProtocol GoDoc, the two engine branches, deterministic port and public Kernel tests, and corresponding English/Simplified Chinese execution specification. Keep tests beside their package or in the existing tests/integration/kernel suite, as appropriate. Reuse existing fixtures and correlation/accounting mechanisms.
+The scoped implementation is tracked in #36 and PR #37. The accepted implementation scope was confined to model error declaration and GoDoc, domain.ErrorProtocol GoDoc, the two engine branches, deterministic port and public Kernel tests, and corresponding English/Simplified Chinese execution specification. Keep tests beside their package or in the existing tests/integration/kernel suite, as appropriate. Reuse existing fixtures and correlation/accounting mechanisms.
 
 Proposed verification cases:
 
@@ -102,7 +102,14 @@ Review the code and its docs together before merge. The English and Simplified C
 
 ## 6. Decision and exclusions
 
-Accepted by the maintainer in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290). Adopt the narrow sentinel, explicit protocol-error semantic extension and unknown-Usage rule in section 3, including the Next EOF-before-sentinel ordering. The English-only proposal/ADR language policy is also accepted. An accepted design is not implementation evidence; follow section 5 in a separate scoped implementation issue after this design PR merges.
+Accepted by the maintainer in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290). Adopt the narrow sentinel, explicit protocol-error semantic extension and unknown-Usage rule in section 3, including the Next EOF-before-sentinel ordering. The English-only proposal/ADR language policy is also accepted. Implementation is recorded in #36 and PR #37; the historical design and verification requirements above remain the accepted contract.
+
+### Implementation evidence
+
+- `model.ErrProtocol` is declared in `model/model.go`; the two classification branches are in `internal/execution/run_model.go`, preserving context and Next EOF precedence. `domain/errors.go` and the English/Simplified Chinese specifications document the extended category.
+- Deterministic public Kernel tests exercise direct/wrapped sentinel errors, both Stream and Next context-precedence paths, EOF precedence, safe diagnostics, attempt accounting, prior Usage preservation and stream cleanup. Review feedback on cancellation testing and the scope of unknown Usage was addressed in commit `14abcc5f78fe89cd6a96a6233f2a49fac006f0e5`.
+- PR #37 reports clean gofmt, vet, test, race and build results on Go 1.26.11 and Go 1.27.4, with 217 top-level tests and 415 including subtests, plus normal and cached-offline Calculator verification. These are contributor-reported local results, not an independent test rerun by the reviewer. The final status-only documentation change does not alter Go code or tests.
+- The implementation adds no third-party dependency, new event type, signature change or provider-specific Kernel code. The real OpenAI adapter remains tracked by #30; this record does not establish provider compatibility or release readiness.
 
 Non-goals: broader error taxonomy or diagnostic passthrough, new usage reporting channel, changes to public method signatures or Run state, retry/recovery, context hooks, provider transport implementation, release, or CI. The initial adapter's FailureNotices and ModelRef validation stay adapter-local.
 
