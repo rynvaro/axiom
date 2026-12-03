@@ -8,17 +8,17 @@
 
 聚焦可靠、可独立嵌入的单 Run Kernel。只开发验证其契约所必需的具体适配器和示例。最终项目/模块组织方式、完整 Runtime 组装、记忆产品和编排留待各自的规划阶段。
 
-A0 前的基线：main 分支 `341635ded08464131437018a1434498b5dfb2fd1`（PR #24 已合并）。下文记录 PR #27 代码修订 `01ff60c` 的 A0 实施证据；完成仍以审查及合并为准。[跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1) 中 v0.0.1 范围内的实现任务全部完成；发布验收与正式发布仍是独立事项。下表基于当前代码及此前审查证据，不代表重新执行了 Go 测试套件。
+当前基线：main 分支 `ee13232a74d38c3ef781540f8c037cdc675ad4d5`（PR #38 已合并）。A0（#26/#27）与测试组织后续工作（#28/#29）已完成。A1（#30/#38）已完成，包括模型协议错误信号（#36/#37）和显式工具调用顺序（#39/#40）。下文的 A0 实施证据保留为历史记录。[跟踪 Issue #1](https://github.com/rynvaro/axiom/issues/1) 中 v0.0.1 范围内的实现任务全部完成；发布验收与正式发布仍是独立事项。下表基于当前代码及此前审查证据，不代表重新执行了 Go 测试套件。
 
 | 领域 | 已实现 | 当前限制 |
 | --- | --- | --- |
 | 执行 | AgentDefinition、冻结的 RunConfig、有界模型/工具循环、合法状态转换及 Step 记录 | 无暂停、恢复、Checkpoint 恢复或自动重试。 |
 | Session 与上下文 | Session 隔离、有序已提交历史、请求组装、失败历史策略 | 仅进程内 Store；无上下文转换契约、历史裁剪或摘要。 |
-| 模型 | 统一 Model/Stream 接口、文本/工具参数增量、结束原因、Usage | 只有脚本模型；无真实供应商接入。 |
+| 模型 | 统一 Model/Stream 接口、文本/工具参数增量、显式工具调用 Ordinal、结束原因、Usage、OpenAI-compatible 流式适配器 | 单 choice 文本/函数工具范围；拒绝已发布失败通知；DeepSeek 已冒烟验证，其他供应商未实测。 |
 | 工具 | 注册表、严格 Schema 校验、关联工具结果、串行执行 | 无通用幂等、结果确认或工具并行。 |
 | 状态 | Store 接口、内存适配器、原子 Session 占用及修订号校验提交 | 无持久化后端、跨进程执行所有权或恢复。 |
 | 事件与控制 | Start、Events、Wait、Cancel、GetRun、有序有界实时流、截止时间和步数限制 | 单实时消费者；无持久事件回放；Usage 统计并非 Token 预算强制执行。 |
-| 验证 | 离线 Calculator 示例和确定性测试 | 无真实模型多轮流式示例或独立领域集成。 |
+| 验证 | 离线 Calculator、确定性 Kernel 与适配器集成测试、已报告的 DeepSeek 真实冒烟验证 | 专用 Chat 和 Streaming 示例（#31/#32）及独立领域集成仍待完成。 |
 
 当前契约和[已接受的包设计](../proposals/0002-package-architecture.md)继续有效。不能仅因下文列出未来候选项就修改它们。
 
@@ -28,9 +28,9 @@ A0 前的基线：main 分支 `341635ded08464131437018a1434498b5dfb2fd1`（PR #2
 
 | 优先级 | 工作方向 | 边界 | 下一步决策/验证 |
 | --- | --- | --- | --- |
-| P0 / 1 | 私有执行引擎迁移 | 根包公共 API + internal/execution | 已在 PR #27 实施；审查合并后完成，再接入真实模型。 |
-| P0 / 2 | 真实模型适配器 | Kernel 外；必要的配套验证 | 使用现有 Model/Stream 契约实现 OpenAI-compatible 流式适配器。 |
-| P0 / 3 | 真实执行验证 | Kernel 外的示例/消费者 | 使用同一 Kernel 验证多轮聊天、增量输出与真实工具调用。 |
+| P0 / 1 | 私有执行引擎迁移 | 根包公共 API + internal/execution | 已完成：#26/#27 已合并；#28/#29 已重组测试。 |
+| P0 / 2 | 真实模型适配器 | Kernel 外；必要的配套验证 | 已完成：#30/#38 已合并；已集成协议错误和 Ordinal 依赖 #36/#39。 |
+| P0 / 3 | 真实执行验证 | Kernel 外的示例/消费者 | 可开始：#31 Chat 与 #32 Streaming；A1 依赖已满足。 |
 | P0 / 4 | 上下文处理契约 | Kernel 机制，外部策略 | 判断现有 Model 包装是否足够；仅为无法满足的需求设计最小扩展。 |
 | P0 / 5 | 持久化状态与恢复设计 | Kernel + Store 契约；后端在 Kernel 外 | 在选择实现步骤前，一起定义持久化、安全恢复点、所有权、中断与不确定副作用。 |
 | P1 / 6 | 持久化 Store 实现 | Kernel 外的具体后端 | 相关契约确定后，用最小本地后端（如 SQLite）验证原子性与持久化状态。 |
@@ -76,7 +76,7 @@ axiom/
 └── examples/
 ```
 
-两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树展示实现职责。A0 把公共行为测试保留在根包 `package axiom_test`，未拆分测试辅助代码。后续 Issue #28 将该测试套件移至 `tests/integration/kernel/`（`package kernel_test`），并按 Model/Tool/Store/辅助函数职责拆分共享辅助代码；根包仅保留 `axiom_test.go` 导入冒烟测试。`start_error_mapping_test.go` 覆盖迁移后的宿主错误映射边界；现有 Calculator 源码保持不变。
+两份 `run_handle.go` 有意采用相同的职责命名，但属于不同 Go Package：根包文件声明唯一的公共 `RunHandle` 接口，内部文件包含具体 Handle 实现。根包通过精简的内部入口取得具体 Handle，并以 `RunHandle` 接口返回；实现不导入根包接口。目录树展示实现职责。A0 把公共行为测试保留在根包 `package axiom_test`，未拆分测试辅助代码。后续 Issue #28 将该测试套件移至 `tests/integration/kernel/`（`package kernel_test`），并按 Model/Tool/Store/辅助函数职责拆分共享辅助代码；根包仅保留 `axiom_test.go` 导入冒烟测试。`start_error_mapping_test.go` 覆盖迁移后的宿主错误映射边界；Calculator 行为保持不变（其脚本工具调用事件随后在 #40 中迁移为 Ordinal）。
 
 根包校验注入依赖，每个 Kernel 构造一次 `execution.Engine`。`Engine.Start` 拥有内聚的准入及启动流程，并返回具体 Handle；根包负责 Start 与 GetRun 面向宿主的错误映射。引擎持有依赖而非共享 Run 状态。仅依赖标准库的 `internal/nilcheck` 叶子包统一构造函数、准入时 Executor、Model Stream 及工具注册的 typed-nil 判断；各调用方保留自己的校验与错误语义。
 
@@ -98,9 +98,11 @@ axiom/
 
 Kernel 已拥有 `model.Model`、`model.Stream` 和统一的请求/事件。供应商特定逻辑留在根包执行引擎外。优先实现一套兼容协议，而不是为每个模型名称开发适配器。验证实际兼容性，不能假设所有兼容供应商的行为完全一致。
 
-实现前讨论的范围：配置（BaseURL、凭据、模型选择）、历史与工具调用/结果映射、流式文本与交错工具参数、结束原因、真实/未知 Usage、失败通知的安全传递、协议错误、Context 取消和资源释放。不得静默丢弃运行时数据、将其提升为高权限指令、泄露秘密或静默重放已经消费了部分响应的调用。
+**状态：已完成。** [Issue #30](https://github.com/rynvaro/axiom/issues/30) 与 [PR #38](https://github.com/rynvaro/axiom/pull/38) 已合并至 `ee13232`。适配器位于根 Go Module 的 `adapters/openai/`，使用固定版本的官方 OpenAI Go SDK Chat Completions 请求 API 和公共 SSE 解码器。Kernel 与接口包不导入适配器或 SDK。已接受的模型协议错误信号（Proposal 0003，#36/#37）及供应商中立的工具调用 Ordinal（#39/#40）均已实现；无需在适配器内重排缓冲。
 
-验收方向：无需 API Key 的确定性协议样例及取消/错误测试，外加可选且有文档说明的真实 API 验证。Kernel 不导入供应商 SDK。仅当任务需要时决定适配器打包方式及采用 SDK 还是 HTTP 实现。
+已实现的协议范围：宿主显式提供 BaseURL/APIKey 与冻结的 Run ModelRef、单 choice 文本/函数工具、有序历史与关联结果、增量/交错片段、严格的结束原因加 `[DONE]`、真实/未知 Usage、Context 取消、响应限额、安全错误与无自动重试。已发布的 FailureNotices 在 I/O 前被拒绝，不静默丢弃或提升权限。默认 Isolate 失败历史策略允许失败 Run 后继续后续轮次。具体配置、限制及支持范围参见[适配器 README](../../../adapters/openai/README.zh-CN.md)。
+
+验证记录：PR #38 报告在 Go 1.26.11 与 1.27.4 上通过本地 gofmt/vet/test/race/build（275 个顶层测试，含子测试共 552 个）、正常及依赖缓存就绪后的 Calculator 离线运行，以及确定性的本地适配器/Kernel fixture。报告的 2026-12-04 DeepSeek 冒烟验证覆盖文本流式输出和 Calculator 工具往返；此前有一次模型调用失败，原因未确认。OpenAI 官方接口未实测。PR 还披露一次未捕获输出的短暂测试失败计数、之后干净的重复验证，以及未执行全新检出验证。本次规划更新未独立重新运行测试或真实调用。这些结果不代表未来示例或所有兼容供应商已得到验证。
 
 ### A2. 真实多轮流式消费者
 
@@ -128,8 +130,8 @@ Kernel 已拥有 `model.Model`、`model.Stream` 和统一的请求/事件。供�
 | 示例 | 状态/优先级 | 用途与验收方向 |
 | --- | --- | --- |
 | [`examples/calculator/`](../../../examples/calculator/) | 已实现 | 使用公共 API 与真实工具执行的离线、确定性模型 → 工具 → 模型 Run。保留为无需供应商凭据的回归示例。 |
-| `examples/chat/` | 已规划 / P0 | 真实模型、同一 Session 中的多次 Run、自动组装已提交历史和工具调用。展示 Start、Wait、错误处理与取消，不再实现另一套 Agent Loop。 |
-| `examples/streaming/` | 已规划 / P0 | 聚焦真实模型的单 Run 示例，展示通过 Events 获取文本增量、模型/工具生命周期事件、临时文本与最终文本的区别，以及独立且权威的 Wait 结果。 |
+| `examples/chat/` | 可开始 / P0（[#31](https://github.com/rynvaro/axiom/issues/31)） | 真实模型、同一 Session 中的多次 Run、自动组装已提交历史和工具调用。展示 Start、Wait、错误处理与取消，不再实现另一套 Agent Loop。 |
+| `examples/streaming/` | 可开始 / P0（[#32](https://github.com/rynvaro/axiom/issues/32)） | 聚焦真实模型的单 Run 示例，展示通过 Events 获取文本增量、模型/工具生命周期事件、临时文本与最终文本的区别，以及独立且权威的 Wait 结果。 |
 | `examples/http-sse/` | 候选 / P1 | 最小宿主侧 HTTP/SSE 桥接，展示事件转发、断开/取消策略及最终结果处理。Kernel 不引入 HTTP 服务依赖。 |
 
 ```text
@@ -140,7 +142,7 @@ examples/
 └── http-sse/      # P1 候选：HTTP/SSE 集成
 ```
 
-Chat 和 Streaming 均依赖 A1 的真实模型适配器，并验证 A2 的真实消费者目标。每个示例聚焦不同使用方式；复用适配器，避免重复实现协议或执行逻辑。HTTP/SSE 候选项在基础流式示例之后、有消费者需求时推进。每个新示例应包含中英文运行说明、配置与限制、适用的确定性验证，以及使用用户自行提供凭据（绝不提交凭据）的可选真实 API 验证。实际执行证据与规划行为分开记录；常规测试套件不要求真实凭据。
+Chat 和 Streaming 验证 A2 的真实消费者目标；其 A1 依赖已经满足。示例宿主显式读取 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 和 `OPENAI_MODEL`，向适配器与 Kernel 提供配置/ModelRef；适配器不读取 SDK 的环境变量默认值。Chat 使用顺序交互输入、明确的活跃 Run 取消/退出处理及默认 Isolate 失败历史策略。Streaming 区分 Run、事件观察与等待 Context；通过带门控的本地 HTTP SSE fixture 证明示例经真实适配器在完成前增量输出。停止观察不会自动取消 Run。每个示例聚焦不同使用方式；复用适配器，避免重复实现协议或执行逻辑。HTTP/SSE 候选项在基础流式示例之后、有消费者需求时推进。每个新示例应包含中英文运行说明、配置与限制、适用的确定性验证，以及使用用户自行提供凭据（绝不提交凭据）的可选真实 API 验证。实际执行证据与规划行为分开记录；常规测试套件不要求真实凭据。
 
 ## 4. 阶段 B：持久化执行与控制
 
@@ -176,13 +178,13 @@ Kernel 拥有合法转换和 Resume 语义；可复用的外部协调器可以�
 | --- | --- | --- |
 | 整体方向 | 以内核为基础的可组合 Runtime；Kernel 可独立使用。 | 最终 Go Module/仓库组织、可选门面。 |
 | 近期范围 | 完善 Kernel 机制，使用必要的适配器/示例验证。 | 各新功能与版本的详细范围。 |
-| 执行引擎布局 | PR #27 的 A0 实现：私有 `internal/execution`、根包公共 API、共享 `internal/nilcheck`；错误映射留在根包。 | A0 设计无未决问题；文档审查与合并仍是完成门槛。 |
-| 模型适配器 | 统一接口已在 Kernel；具体实现在外。 | 首个适配器协议细节、SDK/依赖、打包。 |
+| 执行引擎布局 | PR #27 的 A0 实现：私有 `internal/execution`、根包公共 API、共享 `internal/nilcheck`；错误映射留在根包。 | A0 无未决问题；已审查合并。 |
+| 模型适配器 | A1 #30/#38 已完成：根 Module 内的 OpenAI-compatible Chat Completions；供应商特定实现在 Kernel 外。 | 更多供应商验证；如有需求，忠实表达失败通知。 |
 | 记忆/上下文 | Kernel 拥有历史与必要通用扩展机制；策略外置。 | 现有包装是否足够、精确的安全处理契约。 |
 | 恢复 | 正确 Resume/所有权/状态转换需要 Kernel/Store 原语；协调外置。 | 恢复契约、后端语义、不确定副作用。 |
 | 编排 | 在单 Run Kernel 外。 | 后续独立规划。 |
 
-**下次讨论：** 完成 A0 文档审查并合并 PR #27。A0 合并后推进 A1/A2，并识别最小必要的 Context 与持久化状态提案。排序是当前工作优先级，不是立即实施所有阶段的许可。
+**下次讨论：** 实现并审查 #31 Chat 与 #32 Streaming（A2/A4），再依据真实消费者证据完成 #33 Context 处理设计；在适当的门槛讨论持久化状态设计。排序是当前工作优先级，不是立即实施所有阶段的许可。
 
 ## 7. 维护流程
 
