@@ -153,10 +153,14 @@ func TestToolCallsScrambledDenseOrdinals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRun should not fail: %v", err)
 	}
-	if len(snap.Transcript) < 2 || len(snap.Transcript[1].ToolCalls) != 3 ||
-		snap.Transcript[1].ToolCalls[0].ID != "c0" || snap.Transcript[1].ToolCalls[1].ID != "c1" ||
-		snap.Transcript[1].ToolCalls[2].ID != "c2" {
-		t.Errorf("assistant message = %+v, want calls c0, c1, c2 in ordinal order", snap.Transcript[1])
+	if len(snap.Transcript) < 2 {
+		t.Fatalf("transcript has %d messages, want at least 2 (user, assistant)", len(snap.Transcript))
+	}
+	assistant := snap.Transcript[1]
+	if len(assistant.ToolCalls) != 3 ||
+		assistant.ToolCalls[0].ID != "c0" || assistant.ToolCalls[1].ID != "c1" ||
+		assistant.ToolCalls[2].ID != "c2" {
+		t.Errorf("assistant message = %+v, want calls c0, c1, c2 in ordinal order", assistant)
 	}
 }
 

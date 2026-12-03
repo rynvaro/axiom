@@ -138,18 +138,6 @@ func (r *runState) buildRequest() model.Request {
 	}
 }
 
-// consumeModel consumes one model stream until its completed event,
-// assembling text and tool-argument fragments by CallID. It stops
-// consuming at completed and closes the stream; it never reads to
-// EOF to detect a second completed or later deltas, and it never
-// executes fragments. Usage is added exactly once per attempt: the
-// completed event's Usage, or nil when the attempt produced no
-// usable usage.
-//
-// On a malformed stream, an unsuccessful completion, or a transport
-// error it returns a runFailure. A Run context end takes precedence
-// over apparent success or model failure: when the Run context ended,
-// the outcome is the context outcome, not the model error.
 // pendingCall is the per-call state of one announced tool call:
 // its declared ordinal, its identity, and the argument fragments
 // accumulated so far. Calls are keyed by CallID, so interleaved
@@ -162,6 +150,18 @@ type pendingCall struct {
 	args    *strings.Builder
 }
 
+// consumeModel consumes one model stream until its completed event,
+// assembling text and tool-argument fragments by CallID. It stops
+// consuming at completed and closes the stream; it never reads to
+// EOF to detect a second completed or later deltas, and it never
+// executes fragments. Usage is added exactly once per attempt: the
+// completed event's Usage, or nil when the attempt produced no
+// usable usage.
+//
+// On a malformed stream, an unsuccessful completion, or a transport
+// error it returns a runFailure. A Run context end takes precedence
+// over apparent success or model failure: when the Run context ended,
+// the outcome is the context outcome, not the model error.
 func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, stepID, msgID string) (*modelResponse, *runFailure) {
 	defer stream.Close()
 	resp := &modelResponse{stepID: stepID, msgID: msgID}
