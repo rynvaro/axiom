@@ -8,17 +8,17 @@
 
 Focus on a reliable, independently embeddable single-Run Kernel. Develop only the concrete adapters and examples necessary to exercise its contracts. Defer the final project/module organization and full Runtime composition, memory products and orchestration until their respective planning stages.
 
-Pre-A0 baseline: main at `341635ded08464131437018a1434498b5dfb2fd1` (PR #24 merged). The A0 implementation evidence below is from PR #27 at code revision `01ff60c`; completion remains gated on review and merge. All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
+Current baseline: main at `ee13232a74d38c3ef781540f8c037cdc675ad4d5` (PR #38 merged). A0 (#26/#27) and the test organization follow-up (#28/#29) are complete. A1 (#30/#38) is complete, including the model protocol-error signal (#36/#37) and explicit tool-call order (#39/#40). The A0 implementation evidence below remains a historical record. All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
 
 | Area | Implemented | Current limitation |
 | --- | --- | --- |
 | Execution | AgentDefinition, frozen RunConfig, bounded model/tool loop, legal transitions and recorded Steps | No pause, resume, checkpoint recovery or automatic retry. |
 | Session and context | Session isolation, ordered committed history, request assembly, failure-history policy | In-process Store only; no context transformation contract, history pruning or summary. |
-| Model | Normalized Model/Stream ports, text/tool argument deltas, finish reasons, Usage | Scripted model only; no real provider integration. |
+| Model | Normalized Model/Stream ports, text/tool argument deltas, explicit tool-call ordinals, finish reasons, Usage, OpenAI-compatible streaming adapter | Single-choice text/function profile; published failure notices rejected; DeepSeek smoke-tested, other providers not live-verified. |
 | Tools | Registry, strict schema validation, correlated tool results, serial execution | No generic idempotency, reconciliation or parallel tools. |
 | State | Store port, memory adapter, atomic Session reservation and revision-checked commits | No durable backend or cross-process execution ownership/recovery. |
 | Events and control | Start, Events, Wait, Cancel, GetRun, ordered bounded live stream, deadlines and step limits | Single live consumer; no durable replay; Usage accounting, not token-budget enforcement. |
-| Verification | Offline Calculator example and deterministic tests | No real-model multi-turn streaming example or independent domain integration. |
+| Verification | Offline Calculator, deterministic Kernel and adapter integration tests, reported DeepSeek live smoke test | Dedicated Chat and Streaming examples (#31/#32) and independent domain integration remain pending. |
 
 Current contracts and the [accepted package design](../proposals/0002-package-architecture.md) stay in force. Do not change them merely because a future candidate appears below.
 
@@ -28,9 +28,9 @@ Priorities express current judgment, not version commitments or dates. A candida
 
 | Priority | Workstream | Boundary | Next decision / evidence |
 | --- | --- | --- | --- |
-| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Implemented in PR #27; complete on reviewed merge, before real-model integration. |
-| P0 / 2 | Real model adapter | Outside Kernel; required validation companion | OpenAI-compatible streaming adapter using existing Model/Stream contracts. |
-| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Multi-turn chat, incremental output and actual tool calls through one Kernel. |
+| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Complete: #26/#27 merged; tests reorganized by #28/#29. |
+| P0 / 2 | Real model adapter | Outside Kernel; required validation companion | Complete: #30/#38 merged; protocol-error and Ordinal dependencies #36/#39 integrated. |
+| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Ready: #31 Chat and #32 Streaming; A1 dependency satisfied. |
 | P0 / 4 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
 | P0 / 5 | Durable state and recovery design | Kernel + Store contract; backend outside Kernel | Define persistence, safe checkpoints, ownership, interruption and uncertain effects together before selecting implementation steps. |
 | P1 / 6 | Persistent Store implementation | Concrete backend outside Kernel | Validate required atomicity and durable state with a minimal local backend, e.g. SQLite, after the relevant contract decision. |
@@ -76,7 +76,7 @@ axiom/
 └── examples/
 ```
 
-The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The tree shows implementation responsibilities. A0 kept the public behavioral tests at root in `package axiom_test` and did not split the fixtures. Follow-up issue #28 then moved that suite to `tests/integration/kernel/` (`package kernel_test`) and split the shared fixtures by Model/Tool/Store/helper responsibility; the root keeps only the `axiom_test.go` import smoke test. `start_error_mapping_test.go` covers the moved host-facing error boundary; the existing Calculator source remains unchanged.
+The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The tree shows implementation responsibilities. A0 kept the public behavioral tests at root in `package axiom_test` and did not split the fixtures. Follow-up issue #28 then moved that suite to `tests/integration/kernel/` (`package kernel_test`) and split the shared fixtures by Model/Tool/Store/helper responsibility; the root keeps only the `axiom_test.go` import smoke test. `start_error_mapping_test.go` covers the moved host-facing error boundary; the Calculator behavior was preserved (its scripted tool-call event was later migrated to Ordinal in #40).
 
 Root validates injected dependencies and constructs `execution.Engine` once per Kernel. `Engine.Start` owns cohesive admission/startup and returns its concrete handle; root maps host-facing errors for Start and GetRun. The engine holds dependencies, not shared Run state. The stdlib-only `internal/nilcheck` leaf consolidates typed-nil checks for the constructor, admission-time Executor, Model Stream and registry registration. Each caller retains its own validation and error semantics.
 
@@ -98,9 +98,11 @@ Acceptance and documentation:
 
 The Kernel already owns `model.Model`, `model.Stream` and normalized requests/events. Keep provider-specific logic outside the root engine. Prefer one compatible protocol implementation first, not an adapter for every model name. Validate actual compatibility rather than assuming every compatible provider behaves identically.
 
-Scope to discuss before implementation: configuration (BaseURL, credentials and model selection), history and tool call/result mapping, streamed text and interleaved tool arguments, finish reasons, actual/unknown Usage, safe handling of failure notices, protocol errors, context cancellation and resource cleanup. Do not silently drop runtime data, elevate it to privileged instructions, expose secrets or silently replay a partially consumed invocation.
+**Status: complete.** [Issue #30](https://github.com/rynvaro/axiom/issues/30) and [PR #38](https://github.com/rynvaro/axiom/pull/38) are merged at `ee13232`. The adapter lives in `adapters/openai/` in the root module and uses the pinned official OpenAI Go SDK's Chat Completions request API and public SSE decoder. Kernel and ports do not import the adapter or SDK. The accepted model protocol-error signal (Proposal 0003, #36/#37) and provider-neutral tool-call Ordinal (#39/#40) are implemented; no adapter reorder buffer is required.
 
-Acceptance direction: deterministic protocol fixtures and cancellation/error tests without API keys, plus optional documented live verification. No provider SDK import in the Kernel. Decide adapter packaging and SDK versus HTTP implementation only when the task requires it.
+Implemented profile: explicit host-supplied BaseURL/APIKey and frozen Run ModelRef, single-choice text/function tools, ordered history and correlated results, incremental/interleaved fragments, strict finish plus `[DONE]`, actual/unknown Usage, context cancellation, response limits, safe errors and no automatic retries. Published FailureNotices are rejected before I/O rather than silently dropped or elevated. The default Isolate failure-history policy allows later turns after a failed Run. See the [adapter README](../../adapters/openai/README.md) for exact configuration, limits and supported profile.
+
+Verification record: PR #38 reports passing local gofmt/vet/test/race/build on Go 1.26.11 and 1.27.4 (275 top-level tests, 552 including subtests), normal and cached-offline Calculator, and deterministic local adapter/Kernel fixtures. The reported DeepSeek smoke check on 2026-12-04 covered text streaming and a calculator tool round trip; one earlier model invocation failed for an unconfirmed reason. OpenAI itself was not live-verified. The PR also discloses an uncaptured transient test-failure count followed by clean reruns, and no clean-checkout execution. This plan update does not independently rerun tests or live calls. These results do not verify the future examples or all compatible providers.
 
 ### A2. Real multi-turn streaming consumer
 
@@ -128,8 +130,8 @@ Keep runnable examples outside the Kernel. The following is an explicit example 
 | Example | Status / priority | Purpose and acceptance direction |
 | --- | --- | --- |
 | [`examples/calculator/`](../../examples/calculator/) | Implemented | Offline, deterministic model → tool → model run using the public API and an actual tool execution. Retain as a regression example with no provider credentials. |
-| `examples/chat/` | Planned / P0 | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
-| `examples/streaming/` | Planned / P0 | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
+| `examples/chat/` | Ready / P0 ([#31](https://github.com/rynvaro/axiom/issues/31)) | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
+| `examples/streaming/` | Ready / P0 ([#32](https://github.com/rynvaro/axiom/issues/32)) | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
 | `examples/http-sse/` | Candidate / P1 | Minimal host-side HTTP/SSE bridge demonstrating event forwarding, disconnect/cancellation policy and final outcome handling. No HTTP server dependency in the Kernel. |
 
 ```text
@@ -140,7 +142,7 @@ examples/
 └── http-sse/      # P1 candidate: HTTP/SSE integration
 ```
 
-Chat and streaming both depend on the real model adapter in A1 and exercise the real-consumer goals in A2. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include bilingual run instructions, configuration and limitations, deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
+Chat and streaming exercise the real-consumer goals in A2; their A1 dependency is satisfied. The example host explicitly reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL` and supplies configuration/ModelRef to the adapter and Kernel; the adapter does not read ambient SDK environment defaults. Chat uses sequential interactive input, explicit active-Run cancellation/exit handling and default Isolate failure history. Streaming distinguishes Run, event-observation and wait contexts; a gated local HTTP SSE fixture must prove incremental example output through the real adapter before completion. Stopping observation does not automatically cancel the Run. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include bilingual run instructions, configuration and limitations, deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
 
 ## 4. Stage B — durable execution and control
 
@@ -176,13 +178,13 @@ Do not implement Manager, Planner, DAG, Scheduler, Worker Pool, multi-Agent coor
 | --- | --- | --- |
 | Overall direction | Kernel-first composable runtime; Kernel remains independently usable. | Final Go module/repository organization, optional facade. |
 | Immediate scope | Finish the Kernel mechanisms and validate with necessary adapters/examples. | Detailed scope of each new feature and version. |
-| Execution engine layout | A0 implementation in PR #27: private `internal/execution`, root public API, shared `internal/nilcheck`; error mapping remains at root. | None for A0 design; documentation review and merge remain the completion gate. |
-| Model adapters | Unified interface is already in Kernel; concrete implementations stay outside it. | First adapter protocol details, SDK/dependencies, packaging. |
+| Execution engine layout | A0 implementation in PR #27: private `internal/execution`, root public API, shared `internal/nilcheck`; error mapping remains at root. | None for A0; reviewed and merged. |
+| Model adapters | A1 #30/#38 complete: OpenAI-compatible Chat Completions in the root module, provider-specific implementation outside Kernel. | Further provider verification, faithful failure-notice representation if needed. |
 | Memory/context | Kernel owns history and necessary generic extension mechanisms; policies outside. | Whether existing wrappers suffice and precise safe processing contract. |
 | Recovery | Correct resume/ownership/state transitions require Kernel/Store primitives; coordination outside. | Recovery contract, backend semantics, uncertain side effects. |
 | Orchestration | Outside single-Run Kernel. | Later independent planning. |
 
-**Next discussion:** finish A0 documentation review and merge PR #27. After A0 is merged, proceed with A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
+**Next discussion:** implement and review #31 Chat and #32 Streaming (A2/A4), then finalize #33 Context processing design from real consumer evidence; discuss durable-state design at the appropriate gate. The ordering is a working priority, not permission to implement all stages now.
 
 ## 7. Maintenance workflow
 
