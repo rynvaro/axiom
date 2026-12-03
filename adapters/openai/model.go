@@ -57,6 +57,25 @@ func New(cfg Config) (*Model, error) {
 	}, nil
 }
 
+// budgetMiddleware enforces the per-invocation input budget at the
+// SDK's public response middleware boundary. The middleware wraps
+// the response body before the SDK reads it, so the single budget
+// covers both error bodies — which the SDK reads fully for status
+// >= 400 before returning an API error — and SSE bodies, which the
+// decoder reads. It is built fresh per Stream call and retries are
+// disabled, so one response is bounded by one counter; no second
+// wrapper is applied after Post returns.
+func budgetMiddleware() option.Middleware {
+	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		res, err := next(req)
+		if err != nil || res == nil || res.Body == nil {
+			return res, err
+		}
+		res.Body = &limitedBody{reader: &limitedReader{r: res.Body}, body: res.Body}
+		return res, nil
+	}
+}
+
 // Stream starts one model invocation for req and returns its event
 // stream. Requests carrying failure notices, or naming no model, are
 // rejected before any provider request is made.
@@ -66,7 +85,9 @@ func New(cfg Config) (*Model, error) {
 // response body is decoded with the SDK's public SSE decoder. This
 // keeps the terminal [DONE] marker observable: the stream only
 // completes after both a valid finish observation and the marker.
-// See the stream implementation for the exact completion rule.
+// See the stream implementation for the exact completion rule. The
+// per-invocation input budget is enforced by SDK response
+// middleware, so it bounds error bodies as well as SSE bodies.
 func (m *Model) Stream(ctx context.Context, req model.Request) (model.Stream, error) {
 	if ctx == nil {
 		return nil, errors.New("openai: nil context")
@@ -88,9 +109,19 @@ func (m *Model) Stream(ctx context.Context, req model.Request) (model.Stream, er
 	// path below releases it here.
 	invCtx, cancel := context.WithCancel(ctx)
 	var raw *http.Response
-	err = m.client.Post(invCtx, "chat/completions", params, &raw, option.WithJSONSet("stream", true))
+	err = m.client.Post(invCtx, "chat/completions", params, &raw,
+		option.WithJSONSet("stream", true),
+		option.WithMiddleware(budgetMiddleware()),
+	)
 	if err != nil {
 		cancel()
+		// The budget error is mapped explicitly: it names the
+		// bound, and the SDK returns it unwrapped from its
+		// error-body read, so no body bytes or SDK diagnostics
+		// leak through it.
+		if errors.Is(err, errInputLimit) {
+			return nil, errInputLimit
+		}
 		var apiErr *openai.Error
 		if errors.As(err, &apiErr) {
 			return nil, newProviderError(apiErr.StatusCode)
@@ -112,9 +143,9 @@ func (m *Model) Stream(ctx context.Context, req model.Request) (model.Stream, er
 		cancel()
 		return nil, errors.New("openai: provider returned no response body")
 	}
-	// Bound the total bytes read in this invocation at the body
-	// boundary, before the decoder sees them.
-	raw.Body = &limitedBody{reader: &limitedReader{r: raw.Body}, body: raw.Body}
+	// The response body is already bounded by the per-invocation
+	// budget middleware applied to this Post call; no second
+	// wrapper is applied here.
 	decoder := ssestream.NewDecoder(raw)
 	if decoder == nil {
 		cancel()

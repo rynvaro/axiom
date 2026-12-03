@@ -26,15 +26,18 @@ import (
 // never stored here.
 const maxToolCallArgumentsBytes = 1 << 20
 
-// maxInputBytes bounds the total SSE bytes read in one invocation:
-// text, tool-call arguments, and framing together. The SDK decoder
-// bounds one SSE line (about 32 MiB), but a single SSE event may
-// span arbitrarily many lines and a stream may carry arbitrarily
-// many events, so the line bound alone cannot bound an invocation.
-// 16 MiB is far above any single response the profile supports
-// (at most maxToolCalls calls of at most 1 MiB of arguments each,
-// plus text), while a provider cannot make the adapter accumulate
-// unbounded input even with a finite wall-clock timeout.
+// maxInputBytes bounds the total response body bytes read in one
+// invocation: error bodies and SSE text, tool-call arguments, and
+// framing together. The SDK decoder bounds one SSE line (about
+// 32 MiB), but a single SSE event may span arbitrarily many lines
+// and a stream may carry arbitrarily many events, so the line bound
+// alone cannot bound an invocation. The budget is enforced by SDK
+// response middleware, before the SDK's own error-body read, so a
+// large or endless non-2xx body cannot bypass it.
+// The per-call argument bound and the call count are independent
+// limits, not a decomposition of this one: 64 calls of 1 MiB of
+// arguments each would be 64 MiB, so a response that hits every
+// per-call maximum is rejected by this cumulative bound first.
 const maxInputBytes = 16 << 20
 
 // maxToolCalls bounds the number of tool calls announced in one
@@ -68,6 +71,14 @@ const maxToolCalls = 64
 // it is bridged to invocation cancellation, so cancelling a Next
 // read aborts the provider request. A cancelled read is terminal:
 // the invocation ends and the stream never replays queued events.
+// Both contexts are checked at every boundary where Next could
+// return data or start a read — draining queued events, before
+// blocking, and after the read returns — so cancellation wins over
+// queued events, transport errors, protocol errors, and a clean
+// decoder end. Any terminal failure cancels the owned invocation
+// context, releasing the provider request even on nonblocking
+// paths; Close stays idempotent and responsible for resource
+// release.
 type stream struct {
 	mu sync.Mutex
 
@@ -176,7 +187,10 @@ func (b *limitedBody) Close() error               { return b.body.Close() }
 // non-nil error means no usable event was returned. After the
 // completed event, Next returns io.EOF. A cancelled Next read is
 // terminal: the error is sticky and no queued event is returned
-// afterwards.
+// afterwards. Cancellation of either the Next context or the
+// invocation's parent context wins over queued events and over the
+// read result, and a terminal failure cancels the invocation,
+// releasing the provider request.
 func (s *stream) Next(ctx context.Context) (model.Event, error) {
 	for {
 		s.mu.Lock()
@@ -190,15 +204,19 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 			return model.Event{}, err
 		}
 		if len(s.pending) > 0 {
-			// Check context before returning queued data: a
-			// queued event is not proof the invocation is
-			// still live. A cancelled read ends the
+			// A queued event is not proof the invocation is
+			// still live: check both the Next context and
+			// the owned invocation context before returning
+			// queued data. A cancelled read ends the
 			// invocation, so the error is terminal.
-			if err := ctx.Err(); err != nil {
+			if err := s.contextErrLocked(ctx); err != nil {
 				s.mu.Unlock()
 				return model.Event{}, s.fail(err)
 			}
 			ev := s.pending[0]
+			// Release the popped queue slot so the stream
+			// retains no alias to a returned event.
+			s.pending[0] = model.Event{}
 			s.pending = s.pending[1:]
 			if ev.Kind == model.ModelEventCompleted {
 				s.completed = true
@@ -210,9 +228,9 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 			s.mu.Unlock()
 			return model.Event{}, io.EOF
 		}
-		// Check the Next context before blocking: an
+		// Check both contexts before blocking: an
 		// already-cancelled context must not initiate a read.
-		if err := ctx.Err(); err != nil {
+		if err := s.contextErrLocked(ctx); err != nil {
 			s.mu.Unlock()
 			return model.Event{}, s.fail(err)
 		}
@@ -227,9 +245,24 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 		// provider read. The bridge is removed when the read
 		// returns, so a later Next call with a different
 		// context is unaffected.
+		//
+		// Linearization: stop() only reports whether the
+		// bridge callback was prevented from starting; it
+		// says nothing about whether either context ended.
+		// A cancellation can land concurrently with the
+		// read, and an already-running callback is not a
+		// successfully detached one. The contexts are
+		// therefore checked explicitly after the read
+		// returns, whatever stop() reports, before the read
+		// result is used: a cancelled context wins over a
+		// decoded event, a transport error, or a clean
+		// decoder end.
 		stop := context.AfterFunc(ctx, s.cancel)
 		ok := s.decoder.Next()
 		stop()
+		if err := s.terminalErr(ctx); err != nil {
+			return model.Event{}, s.fail(err)
+		}
 		if !ok {
 			if err := s.decoder.Err(); err != nil {
 				return model.Event{}, s.failRead(ctx, err)
@@ -246,14 +279,50 @@ func (s *stream) Next(ctx context.Context) (model.Event, error) {
 		}
 		s.mu.Unlock()
 		if err != nil {
-			return model.Event{}, err
+			return model.Event{}, s.fail(err)
 		}
 	}
 }
 
+// contextErrLocked reports the context error that ends the
+// invocation right now, if any: the Next context's own error
+// first, then the owned invocation context's error. The caller
+// must hold s.mu; the closed state is checked separately at the
+// top of Next.
+func (s *stream) contextErrLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.ctx.Err()
+}
+
+// terminalErr reports the terminal error that applies right now,
+// if any: the Next context's own error first (its deadline or
+// cancellation is the caller's reason), then a closed stream,
+// then the owned invocation context's error (parent cancellation
+// or deadline, or a bridge cancellation from an earlier Next
+// context). It returns nil when the stream may proceed. It is
+// used after a blocking read, where the stream lock is not held.
+func (s *stream) terminalErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return errStreamClosed
+	}
+	return s.ctx.Err()
+}
+
 // fail records the first terminal error and returns it. Later Next
 // calls return the same error instead of emitting events from a
-// stream that already produced an error.
+// stream that already produced an error. A terminal failure ends
+// the invocation: fail also cancels the owned invocation context,
+// so the provider request is released even when the failure is
+// observed on a nonblocking path, where no read is waiting to be
+// unblocked. Cancel is idempotent; Close calls it as well.
 func (s *stream) fail(err error) error {
 	s.mu.Lock()
 	if s.failed == nil {
@@ -261,6 +330,7 @@ func (s *stream) fail(err error) error {
 	}
 	err = s.failed
 	s.mu.Unlock()
+	s.cancel()
 	return err
 }
 
@@ -318,11 +388,18 @@ func (s *stream) processEventLocked(event ssestream.Event) error {
 		if !s.hasFinish {
 			return fmt.Errorf("openai: terminal marker without a finish reason: %w", model.ErrProtocol)
 		}
-		s.pending = append(s.pending, model.Event{
+		completed := model.Event{
 			Kind:         model.ModelEventCompleted,
 			FinishReason: s.finish,
 			Usage:        s.usage,
-		})
+		}
+		// Transfer ownership of the accumulated usage to the
+		// completed event: the stream retains no alias to the
+		// Usage it returns, as the model.Stream contract
+		// requires. No usage frame can arrive after the
+		// terminal marker, so nothing is lost.
+		s.usage = nil
+		s.pending = append(s.pending, completed)
 		s.done = true
 		return nil
 	}
@@ -522,9 +599,10 @@ func (s *stream) processToolCallDeltaLocked(tc *openai.ChatCompletionChunkChoice
 // It returns the usage and whether this chunk reported any count.
 // Field presence comes from the SDK's metadata, which is trustworthy
 // here because validateChunk already established the shape of every
-// reported count: a field that is absent, null, or wrongly typed is
-// not reported, which is distinct from an explicitly reported zero.
-// No total is inferred.
+// reported count: a field that is absent or null is not reported,
+// which is distinct from an explicitly reported zero, while a
+// present field with the wrong shape is a protocol error, rejected
+// by validateChunk before this runs. No total is inferred.
 func normalizeUsage(chunk *openai.ChatCompletionChunk) (*domain.Usage, bool) {
 	if !chunk.JSON.Usage.Valid() {
 		return nil, false
