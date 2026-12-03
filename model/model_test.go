@@ -1,6 +1,8 @@
 package model_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/rynvaro/axiom/model"
@@ -44,5 +46,21 @@ func TestEnumStringValues(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("enum value = %q, want %q", c.got, c.want)
 		}
+	}
+}
+
+func TestErrProtocolMatching(t *testing.T) {
+	if !errors.Is(model.ErrProtocol, model.ErrProtocol) {
+		t.Error("ErrProtocol should match itself")
+	}
+	wrapped := fmt.Errorf("adapter diagnosis: %w", model.ErrProtocol)
+	if !errors.Is(wrapped, model.ErrProtocol) {
+		t.Error("wrapped ErrProtocol should match through errors.Is")
+	}
+	if errors.Is(errors.New("model unavailable"), model.ErrProtocol) {
+		t.Error("an ordinary error should not match ErrProtocol")
+	}
+	if errors.Is(fmt.Errorf("wrap: %w", errors.New("model unavailable")), model.ErrProtocol) {
+		t.Error("a wrapped ordinary error should not match ErrProtocol")
 	}
 }

@@ -20,8 +20,10 @@ const (
 	// Run.
 	ErrorModel ErrorCode = "model_error"
 	// ErrorProtocol is a malformed normalized protocol event, an
-	// unrecognized provider finish reason, an invalid Usage report, or an
-	// empty assistant response.
+	// unrecognized provider finish reason, an invalid Usage report, an
+	// empty assistant response, or an adapter-detected violation of the
+	// supported model-response protocol, reported with an error matching
+	// the model port's protocol-error signal.
 	ErrorProtocol ErrorCode = "protocol_error"
 	// ErrorToolRejected is a tool call that was rejected before
 	// execution: unknown or disallowed tool, or invalid arguments.

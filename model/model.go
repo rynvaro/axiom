@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 
 	"github.com/rynvaro/axiom/domain"
 )
@@ -128,6 +129,16 @@ type Event struct {
 	// once, on this completed event.
 	Usage *domain.Usage
 }
+
+// ErrProtocol reports a model-protocol violation detected by an adapter.
+// An error matching ErrProtocol from Model.Stream or Stream.Next is
+// classified as a protocol error unless context termination takes
+// precedence. Adapters return it for malformed wire data, inconsistent
+// tool-call identity, an unknown provider finish reason, or invalid
+// terminal framing: defects that cannot be represented as a valid
+// normalized event. Transport failures, provider rejections, and
+// unsupported local configuration remain ordinary model errors.
+var ErrProtocol = errors.New("model protocol error")
 
 // Model is the port a model adapter implements. It streams one normalized
 // model invocation. A non-streaming provider emits its full text and tool
