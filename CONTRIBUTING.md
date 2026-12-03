@@ -24,6 +24,8 @@ Follow the coding conventions in [AGENTS.md](AGENTS.md). Use English for identif
 
 ## Bilingual documentation
 
+New proposals and ADRs default to English only unless the maintainer requests a translation. Existing bilingual pairs remain intact; accepted changes to the public contracts must still be reflected in both versions of the applicable specification.
+
 For paired English and Simplified Chinese documents, follow [the bilingual documentation rules in AGENTS.md](AGENTS.md#bilingual-documentation). English is canonical, but Chinese must be a complete, semantically equivalent translation, including technical details, code, diagrams, decisions and acceptance criteria. Update both versions in the same PR. Explicitly identify translation lag and obtain maintainer approval for any exception before merge.
 
 ## Workflow
