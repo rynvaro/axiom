@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,9 @@ func TestConfigBaseURL(t *testing.T) {
 		{"wrong scheme", "ftp://example.invalid/v1", true},
 		{"no host", "https:///v1", true},
 		{"unparsable", "https://exa mple.invalid/", true},
+		{"user info", "https://user:pass@example.invalid/v1", true},
+		{"query", "https://example.invalid/v1?token=secret", true},
+		{"fragment", "https://example.invalid/v1#frag", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -39,6 +43,34 @@ func TestConfigBaseURL(t *testing.T) {
 				t.Fatalf("validate() = %v, want nil", err)
 			}
 		})
+	}
+}
+
+func TestConfigValidationNeverEchoesURL(t *testing.T) {
+	// Validation errors are fixed strings: a URL carrying user
+	// info or other sensitive parts must not leak into an error.
+	// The secrets below are distinctive values that cannot
+	// collide with the fixed message wording.
+	cases := []struct {
+		baseURL string
+		secrets []string
+	}{
+		{"https://alice:s3cr3t-pass@example.invalid/v1", []string{"alice", "s3cr3t-pass", "example.invalid"}},
+		{"https://example.invalid/v1?token=s3cr3t-token", []string{"s3cr3t-token", "example.invalid"}},
+		{"https://example.invalid/v1#s3cr3t-frag", []string{"s3cr3t-frag", "example.invalid"}},
+		{"https://exa mple.invalid/", []string{"exa mple", "example.invalid"}},
+		{"ftp://example.invalid/v1", []string{"example.invalid"}},
+	}
+	for _, tc := range cases {
+		err := Config{BaseURL: tc.baseURL}.validate()
+		if err == nil {
+			t.Fatalf("validate(%q) = nil, want an error", tc.baseURL)
+		}
+		for _, secret := range tc.secrets {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("validate(%q) error = %q, contains %q", tc.baseURL, err, secret)
+			}
+		}
 	}
 }
 

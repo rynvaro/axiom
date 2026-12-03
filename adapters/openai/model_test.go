@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -15,10 +16,11 @@ import (
 
 // capturedRequest records one provider request the test server saw.
 type capturedRequest struct {
-	method string
-	path   string
-	auth   string
-	body   []byte
+	method  string
+	path    string
+	auth    string
+	headers http.Header
+	body    []byte
 }
 
 // requestRecorder counts provider requests and records them. It is
@@ -49,10 +51,11 @@ func (r *requestRecorder) serve(status int, body string) http.HandlerFunc {
 		raw, _ := io.ReadAll(req.Body)
 		r.mu.Lock()
 		r.requests = append(r.requests, capturedRequest{
-			method: req.Method,
-			path:   req.URL.Path,
-			auth:   req.Header.Get("Authorization"),
-			body:   raw,
+			method:  req.Method,
+			path:    req.URL.Path,
+			auth:    req.Header.Get("Authorization"),
+			headers: req.Header.Clone(),
+			body:    raw,
 		})
 		r.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -180,6 +183,83 @@ func TestModelBaseURLPathPrefix(t *testing.T) {
 	}
 	if last.auth != "Bearer test-key" {
 		t.Errorf("Authorization = %q, want Bearer test-key", last.auth)
+	}
+}
+
+func TestModelIgnoresAmbientEnvironment(t *testing.T) {
+	// Every environment variable the SDK's NewClient would read
+	// is set to a distinctive value pointing elsewhere. The
+	// adapter never calls NewClient, so none of them may reach
+	// the local endpoint: not the base URL, not the key, not the
+	// organization, project, webhook secret, admin key, or
+	// custom headers.
+	t.Setenv("OPENAI_BASE_URL", "https://env.example.invalid/v9")
+	t.Setenv("OPENAI_API_KEY", "env-api-key")
+	t.Setenv("OPENAI_ADMIN_KEY", "env-admin-key")
+	t.Setenv("OPENAI_ORG_ID", "env-org")
+	t.Setenv("OPENAI_PROJECT_ID", "env-project")
+	t.Setenv("OPENAI_WEBHOOK_SECRET", "env-webhook")
+	t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Env-Custom: env-custom-value\nX-Env-Other: env-other-value")
+
+	recorder := &requestRecorder{}
+	server := httptest.NewServer(recorder.serve(200, "data: [DONE]\n\n"))
+	defer server.Close()
+	m := newTestModel(t, server.URL)
+	_, _ = m.Stream(context.Background(), model.Request{
+		ModelRef: "gpt-4o-mini",
+		Messages: []domain.Message{{ID: "m1", Role: domain.MessageRoleUser, Text: "Hi."}},
+	})
+	if got := recorder.count(); got != 1 {
+		t.Fatalf("provider requests = %d, want 1 at the configured endpoint", got)
+	}
+	last, _ := recorder.last()
+	if last.path != "/chat/completions" {
+		t.Errorf("request path = %q, want /chat/completions at the configured endpoint", last.path)
+	}
+	if last.auth != "Bearer test-key" {
+		t.Errorf("Authorization = %q, want Bearer test-key", last.auth)
+	}
+	for _, secret := range []string{"env-api-key", "env-admin-key", "env-org", "env-project", "env-webhook", "env-custom-value", "env-other-value"} {
+		for name, values := range last.headers {
+			for _, value := range values {
+				if strings.Contains(value, secret) {
+					t.Errorf("header %s = %q, contains ambient value %q", name, value, secret)
+				}
+			}
+		}
+	}
+	if got := last.headers.Get("X-Env-Custom"); got != "" {
+		t.Errorf("X-Env-Custom = %q, want it absent", got)
+	}
+	if got := last.headers.Get("OpenAI-Organization"); got != "" {
+		t.Errorf("OpenAI-Organization = %q, want it absent", got)
+	}
+	if got := last.headers.Get("OpenAI-Project"); got != "" {
+		t.Errorf("OpenAI-Project = %q, want it absent", got)
+	}
+}
+
+func TestModelEmptyAPIKeyIgnoresAmbientKey(t *testing.T) {
+	// An empty configured key sends no Authorization header even
+	// when the process environment carries one.
+	t.Setenv("OPENAI_API_KEY", "env-api-key")
+	recorder := &requestRecorder{}
+	server := httptest.NewServer(recorder.serve(200, "data: [DONE]\n\n"))
+	defer server.Close()
+	m, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New() = %v, want nil", err)
+	}
+	_, _ = m.Stream(context.Background(), model.Request{
+		ModelRef: "gpt-4o-mini",
+		Messages: []domain.Message{{ID: "m1", Role: domain.MessageRoleUser, Text: "Hi."}},
+	})
+	last, ok := recorder.last()
+	if !ok {
+		t.Fatal("no provider request recorded")
+	}
+	if last.auth != "" {
+		t.Errorf("Authorization = %q, want it absent for an empty configured key", last.auth)
 	}
 }
 

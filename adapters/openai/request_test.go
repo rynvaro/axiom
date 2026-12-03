@@ -1,7 +1,10 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/rynvaro/axiom/domain"
@@ -181,6 +184,47 @@ func TestBuildParamsTools(t *testing.T) {
 	secondFn := second["function"].(map[string]any)
 	if _, ok := secondFn["parameters"]; ok {
 		t.Errorf("parameters = %v, want it omitted for an empty schema", secondFn["parameters"])
+	}
+}
+
+func TestBuildParamsExactSchemaNumbers(t *testing.T) {
+	// 9007199254740993 is 2^53+1: it rounds to 9007199254740992
+	// through float64, and the SDK's parameter encoder quotes
+	// json.Number values as strings, so only a raw literal
+	// survives the wire encoding unchanged. The assertion is on
+	// the actual request body the server received, not on an
+	// intermediate map.
+	recorder := &requestRecorder{}
+	server := httptest.NewServer(recorder.serve(200, chunkNoUsage("chatcmpl-1", `{"content":"hi"}`, `"stop"`)+doneFrame))
+	defer server.Close()
+	m := newTestModel(t, server.URL)
+	req := baseRequest()
+	req.Tools = []domain.ToolDefinition{{
+		Name:        "pick",
+		Description: "Pick a value.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"v":{"type":"integer","enum":[9007199254740993,1.5,-7]}}}`),
+	}}
+	s, err := m.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Stream() = %v, want nil", err)
+	}
+	defer func() { _ = s.Close() }()
+	last, ok := recorder.last()
+	if !ok {
+		t.Fatal("no provider request recorded")
+	}
+	body := string(last.body)
+	if !strings.Contains(body, "9007199254740993") {
+		t.Errorf("wire body lacks the exact number 9007199254740993: %s", body)
+	}
+	if strings.Contains(body, "9007199254740992") {
+		t.Errorf("wire body contains the rounded number 9007199254740992: %s", body)
+	}
+	if strings.Contains(body, `"9007199254740993"`) {
+		t.Errorf("wire body quotes the number as a string: %s", body)
+	}
+	if !strings.Contains(body, "1.5") || !strings.Contains(body, "-7") {
+		t.Errorf("wire body lacks the other exact numbers: %s", body)
 	}
 }
 

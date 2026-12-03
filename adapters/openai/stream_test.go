@@ -31,6 +31,26 @@ func usageFrame(usage string) string {
 
 const doneFrame = "data: [DONE]\n\n"
 
+func int64Ptr(v int64) *int64 { return &v }
+
+// usageEqual compares two Usage values by their reported counts,
+// not by pointer identity: nil means unreported, distinct from an
+// explicitly reported zero.
+func usageEqual(a, b *domain.Usage) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	equal := func(x, y *int64) bool {
+		if x == nil || y == nil {
+			return x == y
+		}
+		return *x == *y
+	}
+	return equal(a.InputTokens, b.InputTokens) &&
+		equal(a.OutputTokens, b.OutputTokens) &&
+		equal(a.TotalTokens, b.TotalTokens)
+}
+
 // drainEvents collects events until the completed event or an error.
 // It mirrors the engine: it stops at completed and does not read to
 // EOF for a second completed event.
@@ -160,6 +180,31 @@ func TestStreamUsagePresence(t *testing.T) {
 			},
 		},
 		{
+			name: "null count field is unreported",
+			body: chunkNoUsage("chatcmpl-1", `{"content":"hi"}`, `"stop"`) +
+				usageFrame(`{"prompt_tokens":null,"total_tokens":5}`) + doneFrame,
+			check: func(t *testing.T, usage *domain.Usage) {
+				if usage == nil {
+					t.Fatal("Usage = nil, want total 5")
+				}
+				if usage.InputTokens != nil {
+					t.Errorf("InputTokens = %v, want nil for null count", usage.InputTokens)
+				}
+				if usage.TotalTokens == nil || *usage.TotalTokens != 5 {
+					t.Errorf("TotalTokens = %v, want 5", usage.TotalTokens)
+				}
+			},
+		},
+		{
+			name: "empty usage object is unreported",
+			body: "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{}}\n\n" + doneFrame,
+			check: func(t *testing.T, usage *domain.Usage) {
+				if usage != nil {
+					t.Errorf("Usage = %#v, want nil for an empty usage object", usage)
+				}
+			},
+		},
+		{
 			name: "usage in a content chunk",
 			body: "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n" + doneFrame,
 			check: func(t *testing.T, usage *domain.Usage) {
@@ -185,6 +230,83 @@ func TestStreamUsagePresence(t *testing.T) {
 	}
 }
 
+func TestStreamUsageMergeFrames(t *testing.T) {
+	// A later usage frame may repeat identical values or add
+	// fields not yet reported; the merged result is what the
+	// completed event carries.
+	t.Run("additive frames merge", func(t *testing.T) {
+		body := chunkNoUsage("chatcmpl-1", `{"content":"hi"}`, `"stop"`) +
+			usageFrame(`{"prompt_tokens":10}`) +
+			usageFrame(`{"completion_tokens":5,"total_tokens":15}`) +
+			doneFrame
+		s := startTestStream(t, context.Background(), body)
+		events, err := drainEvents(t, context.Background(), s)
+		if err != nil {
+			t.Fatalf("drainEvents() = %v, want nil", err)
+		}
+		last := events[len(events)-1]
+		if last.Kind != model.ModelEventCompleted {
+			t.Fatalf("last event = %#v, want completed", last)
+		}
+		want := &domain.Usage{InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15)}
+		if !usageEqual(last.Usage, want) {
+			t.Errorf("completed usage = %+v, want %+v", last.Usage, want)
+		}
+	})
+	t.Run("identical repeat merges", func(t *testing.T) {
+		body := chunkNoUsage("chatcmpl-1", `{"content":"hi"}`, `"stop"`) +
+			usageFrame(`{"prompt_tokens":10,"total_tokens":12}`) +
+			usageFrame(`{"prompt_tokens":10,"total_tokens":12}`) +
+			doneFrame
+		s := startTestStream(t, context.Background(), body)
+		events, err := drainEvents(t, context.Background(), s)
+		if err != nil {
+			t.Fatalf("drainEvents() = %v, want nil", err)
+		}
+		last := events[len(events)-1]
+		want := &domain.Usage{InputTokens: int64Ptr(10), TotalTokens: int64Ptr(12)}
+		if !usageEqual(last.Usage, want) {
+			t.Errorf("completed usage = %+v, want %+v", last.Usage, want)
+		}
+	})
+}
+
+func TestStreamToolCallsReversedAnnouncements(t *testing.T) {
+	// Wire index 1 is announced before index 0, with argument
+	// fragments interleaved. Arrival order is preserved (no
+	// reorder buffer): the events carry the provider index as
+	// Ordinal, and the Kernel derives execution order from it.
+	body := chunk("chatcmpl-1", `{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"sub","arguments":""}}]}`, "null") +
+		chunk("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"add","arguments":""}}]}`, "null") +
+		chunk("chatcmpl-1", `{"tool_calls":[{"index":1,"function":{"arguments":"{\"a\":"}}]}`, "null") +
+		chunk("chatcmpl-1", `{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":"}}]}`, "null") +
+		chunk("chatcmpl-1", `{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}`, "null") +
+		chunk("chatcmpl-1", `{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}`, `"tool_calls"`) +
+		doneFrame
+	s := startTestStream(t, context.Background(), body)
+	events, err := drainEvents(t, context.Background(), s)
+	if err != nil {
+		t.Fatalf("drainEvents() = %v, want nil", err)
+	}
+	want := []model.Event{
+		{Kind: model.ModelEventToolCallStart, CallID: "call_b", ToolName: "sub", Ordinal: 1},
+		{Kind: model.ModelEventToolCallStart, CallID: "call_a", ToolName: "add", Ordinal: 0},
+		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_b", ArgumentsDelta: `{"a":`},
+		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_a", ArgumentsDelta: `{"a":`},
+		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_b", ArgumentsDelta: "2}"},
+		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_a", ArgumentsDelta: "1}"},
+		{Kind: model.ModelEventCompleted, FinishReason: model.FinishReasonToolCalls},
+	}
+	if len(events) != len(want) {
+		t.Fatalf("events = %d, want %d: %#v", len(events), len(want), events)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Errorf("event %d = %#v, want %#v", i, events[i], want[i])
+		}
+	}
+}
+
 func TestStreamToolCallsInterleaved(t *testing.T) {
 	body := chunk("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"add","arguments":""}}]}`, "null") +
 		chunk("chatcmpl-1", `{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"sub","arguments":""}}]}`, "null") +
@@ -199,8 +321,8 @@ func TestStreamToolCallsInterleaved(t *testing.T) {
 		t.Fatalf("drainEvents() = %v, want nil", err)
 	}
 	want := []model.Event{
-		{Kind: model.ModelEventToolCallStart, CallID: "call_a", ToolName: "add"},
-		{Kind: model.ModelEventToolCallStart, CallID: "call_b", ToolName: "sub"},
+		{Kind: model.ModelEventToolCallStart, CallID: "call_a", ToolName: "add", Ordinal: 0},
+		{Kind: model.ModelEventToolCallStart, CallID: "call_b", ToolName: "sub", Ordinal: 1},
 		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_a", ArgumentsDelta: `{"a":`},
 		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_b", ArgumentsDelta: `{"a":`},
 		{Kind: model.ModelEventToolArgumentsDelta, CallID: "call_a", ArgumentsDelta: "1}"},
@@ -273,6 +395,106 @@ func TestStreamProtocolErrors(t *testing.T) {
 		{
 			name: "first fragment without name",
 			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"arguments":""}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "choice index missing",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"delta":{"content":"hi"}}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "choice index is a float",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":1.5,"delta":{"content":"hi"}}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "choice index is a string",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":"0","delta":{"content":"hi"}}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "choice index overflows",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":100000000000000000000,"delta":{"content":"hi"}}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "choice index is null",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":null,"delta":{"content":"hi"}}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "choices is not an array",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":"x","usage":{"prompt_tokens":5}}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "delta is not an object",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":"x"}]}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "content is a number",
+			body: chunkNoUsage("chatcmpl-1", `{"content":123}`, "null") + doneFrame,
+		},
+		{
+			name: "content is malformed after a valid fragment",
+			body: chunkNoUsage("chatcmpl-1", `{"content":"hi"}`, "null") +
+				chunkNoUsage("chatcmpl-1", `{"content":123}`, "null") +
+				doneFrame,
+		},
+		{
+			name: "finish reason is a number",
+			body: chunkNoUsage("chatcmpl-1", `{}`, `123`) + doneFrame,
+		},
+		{
+			name: "audio is a string",
+			body: chunkNoUsage("chatcmpl-1", `{"audio":"x"}`, "null") + doneFrame,
+		},
+		{
+			name: "function call is a string",
+			body: chunkNoUsage("chatcmpl-1", `{"function_call":"x"}`, "null") + doneFrame,
+		},
+		{
+			name: "tool calls is not an array",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":{}}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call index is a float",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0.5,"id":"call_a","type":"function","function":{"name":"add","arguments":""}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call index is a string",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":"0","id":"call_a","type":"function","function":{"name":"add","arguments":""}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call id is a number",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"id":123,"type":"function","function":{"name":"add","arguments":""}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call type is a number",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":5,"function":{"name":"add","arguments":""}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call arguments is a number",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"add","arguments":42}}]}`, "null") + doneFrame,
+		},
+		{
+			name: "tool call arguments malformed after a valid fragment",
+			body: chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"add","arguments":"{\"a\":"}}]}`, "null") +
+				chunkNoUsage("chatcmpl-1", `{"tool_calls":[{"index":0,"function":{"arguments":42}}]}`, "null") +
+				doneFrame,
+		},
+		{
+			name: "usage is a string",
+			body: `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[],"usage":"x"}` + "\n\n" + doneFrame,
+		},
+		{
+			name: "usage count is a float",
+			body: chunkNoUsage("chatcmpl-1", `{}`, `"stop"`) + usageFrame(`{"prompt_tokens":1.5}`) + doneFrame,
+		},
+		{
+			name: "usage count overflows",
+			body: chunkNoUsage("chatcmpl-1", `{}`, `"stop"`) + usageFrame(`{"prompt_tokens":100000000000000000000}`) + doneFrame,
+		},
+		{
+			name: "usage count is a string",
+			body: chunkNoUsage("chatcmpl-1", `{}`, `"stop"`) + usageFrame(`{"prompt_tokens":"10"}`) + doneFrame,
+		},
+		{
+			name: "conflicting usage reports",
+			body: chunkNoUsage("chatcmpl-1", `{}`, `"stop"`) + usageFrame(`{"prompt_tokens":10}`) + usageFrame(`{"prompt_tokens":11}`) + doneFrame,
 		},
 		{
 			name: "tool call delta without index",
