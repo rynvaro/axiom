@@ -2,6 +2,8 @@
 
 [English](../roadmap.md) · [首页](../../README.zh-CN.md)
 
+长期方向见[愿景](vision.md)，当前 Kernel 专项讨论见[Kernel 专项规划](plans/kernel.md)。其中未来候选项不改变 v0.0.1 的范围。
+
 以下均为计划而非已发布功能；顺序表示依赖，不承诺日期。
 
 ## Phase 0：设计基线

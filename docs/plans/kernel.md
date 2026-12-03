@@ -1,0 +1,184 @@
+# Kernel development plan
+
+[简体中文](../zh-CN/plans/kernel.md) · [Vision](../vision.md) · [Roadmap](../roadmap.md) · [Execution specification](../spec.md)
+
+**Status:** Living discussion plan, submitted for review. This is not a new behavioral specification, release scope or implementation authorization.
+
+## 1. Current focus and baseline
+
+Focus on a reliable, independently embeddable single-Run Kernel. Develop only the concrete adapters and examples necessary to exercise its contracts. Defer the final project/module organization and full Runtime composition, memory products and orchestration until their respective planning stages.
+
+Baseline: main at `341635ded08464131437018a1434498b5dfb2fd1` (PR #24 merged). All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
+
+| Area | Implemented | Current limitation |
+| --- | --- | --- |
+| Execution | AgentDefinition, frozen RunConfig, bounded model/tool loop, legal transitions and recorded Steps | No pause, resume, checkpoint recovery or automatic retry. |
+| Session and context | Session isolation, ordered committed history, request assembly, failure-history policy | In-process Store only; no context transformation contract, history pruning or summary. |
+| Model | Normalized Model/Stream ports, text/tool argument deltas, finish reasons, Usage | Scripted model only; no real provider integration. |
+| Tools | Registry, strict schema validation, correlated tool results, serial execution | No generic idempotency, reconciliation or parallel tools. |
+| State | Store port, memory adapter, atomic Session reservation and revision-checked commits | No durable backend or cross-process execution ownership/recovery. |
+| Events and control | Start, Events, Wait, Cancel, GetRun, ordered bounded live stream, deadlines and step limits | Single live consumer; no durable replay; Usage accounting, not token-budget enforcement. |
+| Verification | Offline Calculator example and deterministic tests | No real-model multi-turn streaming example or independent domain integration. |
+
+Current contracts and the [accepted package design](../proposals/0002-package-architecture.md) stay in force. Do not change them merely because a future candidate appears below.
+
+## 2. Priority and dependency order
+
+Priorities express current judgment, not version commitments or dates. A candidate may be deferred or removed if existing contracts prove sufficient. Work on one bounded issue at a time.
+
+| Priority | Workstream | Boundary | Next decision / evidence |
+| --- | --- | --- | --- |
+| P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Adopt the selected layout; preserve behavior and API before real-model integration. |
+| P0 / 2 | Real model adapter | Outside Kernel; required validation companion | OpenAI-compatible streaming adapter using existing Model/Stream contracts. |
+| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Multi-turn chat, incremental output and actual tool calls through one Kernel. |
+| P0 / 4 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
+| P0 / 5 | Durable state and recovery design | Kernel + Store contract; backend outside Kernel | Define persistence, safe checkpoints, ownership, interruption and uncertain effects together before selecting implementation steps. |
+| P1 / 6 | Persistent Store implementation | Concrete backend outside Kernel | Validate required atomicity and durable state with a minimal local backend, e.g. SQLite, after the relevant contract decision. |
+| P1 / 7 | Safe execution recovery | Kernel primitives + external recovery coordination | Checkpoint / resume, ownership and reconciliation, with explicit recovery limits. |
+| P1 / 8 | Execution control | Kernel primitives, external policies | Pause/resume and approval boundaries; attempt/retry semantics and budgets. Coordinate with recovery design. |
+| P2 / candidate | Advanced execution | Kernel only where justified | Token budgets, parallel tools, event replay, observation extensions, structured inputs/outputs. |
+
+Context and durable-execution design can be discussed independently after the real-model validation identifies gaps. Durable Store, checkpoint, ownership and resume are related decisions, not unrelated feature checkboxes. Do not ship a partial recovery mechanism as a durable-execution guarantee.
+
+## 3. Stage A — real integration and context
+
+### A0. Extract the private execution engine (first task, P0)
+
+**Direction selected by the maintainer:** adopt the private-engine layout now, before real-model integration or new execution mechanisms. This activates the optional `internal/execution` boundary already contemplated by [proposal 0002](../proposals/0002-package-architecture.md); the accepted shared-domain and focused-port architecture remains intact.
+
+The root package currently contains public API and the complete single-Run implementation. Isolate the latter so future Context, Checkpoint, Resume and execution-control changes can evolve without crowding the public entry point. This is a behavior-preserving refactor, not a new runtime facade or a redesign of the execution loop.
+
+Target responsibility layout (filenames illustrative, not a requirement to create empty files):
+
+```text
+axiom/
+├── axiom.go
+├── kernel.go              # Public Kernel API
+├── run_handle.go          # Canonical public RunHandle
+├── internal/
+│   └── execution/
+│       ├── run.go         # Execution loop
+│       ├── run_state.go   # State and commit mechanics
+│       ├── run_handle.go  # Concrete handle implementation
+│       ├── run_model.go   # Model interaction and request assembly
+│       ├── run_tool.go    # Tool execution
+│       ├── run_events.go  # Event production
+│       └── run_terminal.go # Terminal and exceptional outcomes
+├── domain/
+├── model/
+├── tool/
+├── event/
+├── store/
+└── examples/
+```
+
+The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The file tree illustrates implementation responsibilities; it omits tests, which remain organized by the boundary they verify.
+
+Scope and constraints:
+- Root `axiom` retains `Kernel`, `NewKernel`, `Start`, `GetRun` and the single canonical `RunHandle` interface. Preserve their existing signatures, import paths, returned errors and behavioral contracts. No consumer should need to import `internal/execution`.
+- Move cohesive execution state, model/tool loop, request assembly, event production, commit/terminal handling and concrete RunHandle implementation into the private engine. Review admission, prepared tool bindings, Session reservation and dependency ownership together; do not mechanically move files or expose mutable internal state just to bridge packages.
+- Enforce acyclic dependencies: root → internal/execution → domain and focused ports; root may also depend on the ports directly. The private engine must not import root, concrete adapters or future higher-level modules. Its concrete handle can satisfy the root interface structurally; no duplicate public contracts or aliases to disguise cycles.
+- Preserve external-package behavioral tests (`package axiom_test`); keep tests against the public API authoritative. Move or add internal tests only where a real private invariant needs them. If shared test fixtures need organization, split by Model/Tool/Store/helper responsibility without making a public test API or deleting coverage.
+- Do not mix provider adapters, new lifecycle states, recovery implementation, new dependencies or unrelated cleanup into this migration. No module split, no package relocation solely for appearance.
+
+Acceptance and documentation:
+- Review the exact migration boundary and dependency graph in the scoped Issue/PR before implementation; use the existing proposal 0002 decision as the basis. If the detailed design requires a new public contract or a substantive boundary change beyond that proposal, review a focused Proposal first.
+- Confirm the import graph with `go list -deps ./...`, and run the required gofmt/vet/build/test/race checks on the actual revision with supported Go versions. Preserve existing behavioral coverage and regression cases, especially admission atomicity, state transitions, limits, tool correlation, failure-history publication, cancellation, event ordering/overflow and terminal commit failures. Run the existing Calculator example normally and with cached dependencies offline; report actual results and limitations.
+- Review both root READMEs, especially **Quick Start**, Core API, Usage/architecture diagrams and Development/Layout. Keep the Quick Start public integration flow and imports unchanged if compatible; update code snippets, explanations or diagrams where the refactor actually affects them. Verify linked example source and run instructions, and update bilingual architecture/specification/package documentation where implementation ownership is described. Do not claim a changed public API merely because implementation files moved.
+- Completion means a reviewed, merged, independently usable Kernel with the same observable execution semantics and a clean private-engine boundary. A1 and A2 proceed after this migration; no release publication or future feature authorization is implied.
+
+### A1. OpenAI-compatible Model Adapter (after A0)
+
+The Kernel already owns `model.Model`, `model.Stream` and normalized requests/events. Keep provider-specific logic outside the root engine. Prefer one compatible protocol implementation first, not an adapter for every model name. Validate actual compatibility rather than assuming every compatible provider behaves identically.
+
+Scope to discuss before implementation: configuration (BaseURL, credentials and model selection), history and tool call/result mapping, streamed text and interleaved tool arguments, finish reasons, actual/unknown Usage, safe handling of failure notices, protocol errors, context cancellation and resource cleanup. Do not silently drop runtime data, elevate it to privileged instructions, expose secrets or silently replay a partially consumed invocation.
+
+Acceptance direction: deterministic protocol fixtures and cancellation/error tests without API keys, plus optional documented live verification. No provider SDK import in the Kernel. Decide adapter packaging and SDK versus HTTP implementation only when the task requires it.
+
+### A2. Real multi-turn streaming consumer
+
+Use the adapter to build a small CLI example with repeated Start calls using the same SessionID and AgentID, optional live Events consumption and authoritative Wait. Validate history, correlated tool calls and results, actual incremental output, errors and cancellation. Demonstrate a different Session independently when useful. Do not duplicate the Agent Loop or manually maintain the transcript.
+
+A minimal HTTP/SSE example may follow if it reveals a real consumer need; it is not part of the Kernel. A small KubeCause read-only diagnostic path is a useful additional validation consumer, not a requirement to migrate the entire application or wait for all later capabilities.
+
+### A3. Context processing and extension contract
+
+Current `buildRequest` assembles system instructions, published Session history and the current transcript. A context selection/transformation mechanism may be needed for windowing, summarization and memory retrieval. Investigate whether a Model wrapper or other existing port can solve the use case correctly before adding a Kernel hook.
+
+Design questions:
+- At what boundary should a processor run, and who owns the input/output, errors, cancellation and execution/token budgets?
+- How should raw committed history remain distinct from derived model context?
+- How are tool-call/result batches, instruction authority, Session isolation and failure notices preserved?
+- How can external context providers supply data without silently changing the Run's frozen configuration, authorization or persisted transcript?
+- What deterministic default preserves current behavior when no processor is configured?
+
+Acceptance direction: a minimal reviewed contract plus one representative policy (such as bounded history selection) proving the extension works. Summarization algorithms, embeddings, RAG and long-term memory backends remain outside the Kernel; no full memory subsystem is authorized here.
+
+### A4. Examples and integration validation
+
+Keep runnable examples outside the Kernel. The following is an explicit example backlog, not a commitment to create all directories immediately.
+
+| Example | Status / priority | Purpose and acceptance direction |
+| --- | --- | --- |
+| [`examples/calculator/`](../../examples/calculator/) | Implemented | Offline, deterministic model → tool → model run using the public API and an actual tool execution. Retain as a regression example with no provider credentials. |
+| `examples/chat/` | Planned / P0 | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
+| `examples/streaming/` | Planned / P0 | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
+| `examples/http-sse/` | Candidate / P1 | Minimal host-side HTTP/SSE bridge demonstrating event forwarding, disconnect/cancellation policy and final outcome handling. No HTTP server dependency in the Kernel. |
+
+```text
+examples/
+├── calculator/    # Implemented: offline tool execution
+├── chat/          # P0: real model and multi-turn Session
+├── streaming/     # P0: live text and execution events
+└── http-sse/      # P1 candidate: HTTP/SSE integration
+```
+
+Chat and streaming both depend on the real model adapter in A1 and exercise the real-consumer goals in A2. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include bilingual run instructions, configuration and limitations, deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
+
+## 4. Stage B — durable execution and control
+
+### B1. Durable state, checkpoint and ownership contracts
+
+Existing Store transactions and Run revisions provide a starting point, not crash recovery. Determine how a durable backend records complete state, atomically publishes terminal history and manages ownership across process failure. Decide recoverable boundaries, configuration/tool binding reconstruction, time and usage budgets, ownership generations or fencing when needed, and how to distinguish committed, interrupted and uncertain operations.
+
+Design the behavior before implementing a backend. A minimal SQLite backend is a candidate to test atomicity, reopen behavior and failure paths; no database dependency belongs in the Kernel. Persistence of completed history alone must not be called recoverable execution.
+
+### B2. Resume, reconciliation and recovery coordination
+
+A resumed Run should continue only from a validated recoverable state under exclusive execution ownership. A crash between an external tool side effect and result commit makes the outcome uncertain. Define how the Kernel exposes or handles that uncertainty, how external tools can supply stable operation identities or reconciliation evidence, and when execution must stop rather than replay. Do not assume exactly-once effects or safe automatic retries.
+
+The Kernel owns legal transitions and resume semantics; a reusable external coordinator may discover interrupted Runs, arrange ownership and invoke the recovery API. Business-specific compensation remains the responsibility of the tool/application. The current proposal does not establish specific method signatures, lease storage or automatic replay rules.
+
+Acceptance direction: deterministic failure-injection cases across critical commit and invocation boundaries, restart/reopen tests, rejection of stale writers, preserved history/limits, and explicit handling of unresolved external effects. Establish these cases in a concrete Proposal before implementing recovery.
+
+### B3. Pause/resume and bounded retries
+
+Discuss pause at safe execution boundaries, especially before a side-effecting tool for human approval. External policy decides approval; Kernel preserves the execution state and enforces valid control transitions. Decide Session reservation, ownership, cancellation, deadline behavior and recovery of waiting Runs together. A blocking callback that loses state on process failure is not durable pause.
+
+Retry design must distinguish model and tool failures, attempts and accounting, limits, cancellation and potentially executed side effects. Never retry a non-idempotent tool just because the response was lost. Keep retry policy replaceable where practical; Kernel enforces the execution invariants. Coordinate these mechanisms with B1/B2 rather than inventing overlapping state machines.
+
+## 5. Deferred candidates and explicit exclusions
+
+Evaluate token-budget enforcement (currently only Usage), parallel tool execution, event replay/reconnect, observability extensions and structured input/output after there is a demonstrated need. They are not prerequisites to real model use. In particular, live Event Stream and durable event replay are different guarantees.
+
+Do not implement Manager, Planner, DAG, Scheduler, Worker Pool, multi-Agent coordination, full long-term memory, RAG, MCP client, HTTP/SSE service or a mandatory Runtime facade in the Kernel. These can be separate extensions or future modules; their packaging is deferred. If a concrete use case exposes an indispensable execution primitive, review that primitive separately.
+
+## 6. Discussion and decision log
+
+| Topic | Current position | Still open |
+| --- | --- | --- |
+| Overall direction | Kernel-first composable runtime; Kernel remains independently usable. | Final Go module/repository organization, optional facade. |
+| Immediate scope | Finish the Kernel mechanisms and validate with necessary adapters/examples. | Detailed scope of each new feature and version. |
+| Execution engine layout | Maintainer selected private internal/execution first; root retains public API. | Exact migration boundary, internal collaboration and file organization. |
+| Model adapters | Unified interface is already in Kernel; concrete implementations stay outside it. | First adapter protocol details, SDK/dependencies, packaging. |
+| Memory/context | Kernel owns history and necessary generic extension mechanisms; policies outside. | Whether existing wrappers suffice and precise safe processing contract. |
+| Recovery | Correct resume/ownership/state transitions require Kernel/Store primitives; coordination outside. | Recovery contract, backend semantics, uncertain side effects. |
+| Orchestration | Outside single-Run Kernel. | Later independent planning. |
+
+**Next discussion:** review this plan and define the A0 migration scope and acceptance criteria, then implement through a separate Issue/PR. After A0 is merged, proceed with A1/A2 and identify the smallest necessary Context and durable-state proposals. The ordering is a working priority, not permission to implement all stages now.
+
+## 7. Maintenance workflow
+
+At the start of a new planning session, read [Vision](../vision.md), this plan, the relevant current contract and the latest GitHub state. Discuss one workstream, record agreed conclusions and unresolved questions here, and update the overall roadmap only when the stage-level direction changes.
+
+Use a reviewed Proposal for public API, state/transaction or architecture changes. Create scoped Issues when their requirements, boundaries, dependencies and acceptance criteria are clear. Use PRs for changes and keep English and Simplified Chinese in sync. Preserve evidence, document verification limits and keep completed release gates separate from future planning. No implementation or release is authorized by this plan alone.
