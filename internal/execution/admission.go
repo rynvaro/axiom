@@ -59,8 +59,10 @@ func New(m model.Model, registry tool.Registry, s store.Store) *Engine {
 // Start validates req, resolves and prepares the agent's allowed
 // tools, atomically reserves the Session through Store.BeginRun, and
 // returns the handle to the started Run. Start returns after
-// admission, before the Running commit, so Cancel can still land on a
-// Created Run.
+// admission without waiting for the Running commit or Run completion,
+// so Cancel can still land on a Created Run. The launched goroutine
+// may already have progressed before Start returns, so the Run is not
+// guaranteed to still be Created when the handle is received.
 //
 // Admission order: the request is validated first; duplicate allowed
 // tool names are rejected; each allowed tool is resolved through the

@@ -42,13 +42,37 @@ func NewKernel(m model.Model, registry tool.Registry, s store.Store) (*Kernel, e
 }
 
 // Start admits and starts one Run through the private execution
-// engine and returns its handle. Admission order, context lifetime
-// and startup semantics are the engine's: see execution.Engine.
-// Start returns after admission, before the Running commit, so
-// Cancel can still land on a Created Run. Store errors from
-// admission are mapped at this host-facing boundary; every other
-// error is a typed RunError or a context error, unchanged from the
-// engine.
+// engine and returns its handle.
+//
+// Admission order: the request is validated first; duplicate allowed
+// tool names are rejected; each allowed tool is resolved through the
+// Registry and prepared once (tool.Prepare) before BeginRun, so an
+// invalid allowed definition fails admission with invalid_input and
+// no Session is reserved. The same path serves built-in and
+// host-supplied custom registries: the engine only ever sees
+// tool.Registry, and Prepare is applied to every resolved allowed
+// definition regardless of where it came from. A resource-limit
+// rejection of arguments is not an admission failure: it is a normal
+// tool_rejected outcome at execution time.
+//
+// Start returns after admission without waiting for the Running
+// commit or Run completion, so Cancel can still land on a Created
+// Run. The launched goroutine may already have progressed before
+// Start returns, so the Run is not guaranteed to still be Created
+// when the handle is received.
+//
+// The supplied ctx governs the lifetime of the Run: the Run context
+// derives from it with the frozen Timeout, so a parent cancellation
+// cancels the Run and a parent deadline fails it with
+// limit_exceeded. A host wanting execution to survive an HTTP
+// disconnect must supply a separate managed context. If admission has
+// succeeded, the admitted Run is resolved normally even if the parent
+// is now cancelled; a cancelled admission returns the context error
+// and starts no Run.
+//
+// Store errors from admission are mapped at this host-facing
+// boundary; every other error is a typed RunError or a context
+// error, unchanged from the engine.
 func (k *Kernel) Start(ctx context.Context, req domain.RunRequest) (RunHandle, error) {
 	handle, err := k.engine.Start(ctx, req)
 	if err != nil {
