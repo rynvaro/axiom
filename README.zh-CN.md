@@ -182,6 +182,8 @@ go test -race ./...
 go build ./...
 ```
 
+聚焦运行：`go test ./tests/integration/...` 运行公共 Kernel 行为测试套件，`go test . ./domain ./model ./tool ./event ./store/... ./internal/...` 运行包内单元/组件测试（根目录直接 `go test` 仅运行导入冒烟测试）。
+
 ## 许可证
 
 Axiom 采用 [Apache License, Version 2.0](LICENSE)（`Apache-2.0`）。以英文许可证正文为准。
