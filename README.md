@@ -125,6 +125,8 @@ func main() {
 
 [Complete offline example and run instructions](examples/calculator/README.md) · [Source](examples/calculator/main.go)
 
+The [interactive Chat example](examples/chat/README.md) shows a real multi-turn Session against an OpenAI-compatible endpoint: one Run per user turn, committed-history assembly, tool calls, and cancellation.
+
 Closing the event stream, cancelling a read or overflowing the event buffer does not cancel the Run. A nil error from `Wait` means the wait succeeded; check the terminal status and final message separately.
 
 ### Core API

@@ -121,6 +121,8 @@ func main() {
 
 [完整离线示例与运行说明](examples/calculator/README.zh-CN.md) · [源码](examples/calculator/main.go)
 
+交互式 [Chat 示例](examples/chat/README.md)展示了针对 OpenAI 兼容端点的真实多轮 Session：每轮用户输入对应一个 Run、已提交历史自动组装、工具调用与取消。
+
 关闭事件流、取消读取或缓冲区溢出不会取消 Run。`Wait` 返回 nil error 只表示等待成功，仍需检查 Run 的终态和最终消息。
 
 ### 核心 API
