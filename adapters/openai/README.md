@@ -106,9 +106,10 @@ the adapter never calls the SDK's `NewClient`.
   `content_filter` are unsuccessful completions that fail the Run.
   Any other reason is a protocol error.
 - **Usage:** reported on the completed event only, once. Field
-  presence is tracked: a count that is absent, `null`, or wrongly
-  typed is not reported, which is distinct from an explicitly
-  reported zero. The trailing usage frame (empty choices, usage
+  presence is tracked: a count that is absent or `null` is not
+  reported (unknown), which is distinct from an explicitly
+  reported zero, while a present count with the wrong shape is a
+  protocol error. The trailing usage frame (empty choices, usage
   populated) is collected before completion; if no usage is ever
   reported, the completed event carries `nil`. The total is used
   only when the provider reported it and is never derived from
@@ -116,14 +117,20 @@ the adapter never calls the SDK's `NewClient`.
   may repeat identical values or add fields not yet reported; a
   different value for an already-reported field is a protocol
   error, so a prior frame is never silently replaced by a
-  conflicting or partial report.
+  conflicting or partial report. The completed event owns its
+  usage: the stream retains no alias to the Usage it returns.
 - **Cancellation:** each invocation owns a cancellable context. A
   `Next` call honors a context distinct from the invocation
   context: cancelling a `Next` read aborts the provider request,
   and a cancelled read is terminal — no queued event is returned
-  afterwards and the stream never replays. `Close` cancels and
-  releases the request; it is idempotent and unblocks a blocked
-  `Next`.
+  afterwards and the stream never replays. Both contexts are
+  checked whenever `Next` could return data or start a read —
+  draining queued events, before blocking, and after the read
+  returns — so cancellation wins over queued events, transport
+  errors, protocol errors, and a clean decoder end. Any terminal
+  failure cancels the invocation and releases the provider
+  request. `Close` cancels and releases the request; it is
+  idempotent and unblocks a blocked `Next`.
 
 ## Completion rule
 
@@ -147,7 +154,7 @@ precedence.
 | Transport failure, provider HTTP rejection, in-band provider stream error | ordinary error (provider messages are not forwarded) | `model_error` |
 | Malformed chunk, present-but-malformed consumed field, inconsistent tool-call identity or index, unknown finish reason, invalid terminal framing, negative usage, conflicting usage reports | error matching `model.ErrProtocol` | `protocol_error` |
 | Clean end without `[DONE]` | `io.EOF` | `protocol_error` |
-| Input beyond 16 MiB, more than 64 tool calls in one invocation | adapter-local limit error (ordinary error, distinct from `model.ErrProtocol`) | `model_error` |
+| Response body beyond 16 MiB (error or SSE body), more than 64 tool calls in one invocation | adapter-local limit error (ordinary error, distinct from `model.ErrProtocol`) | `model_error` |
 | Non-empty `FailureNotices`, empty `ModelRef` | rejected before any provider request | `model_error` |
 | Context cancelled or invocation timed out | context error | context outcome wins |
 
@@ -174,18 +181,24 @@ provider payloads.
   `function_call` delta are rejected as protocol errors.
 - **No retries.** A failed invocation is reported once; the host
   decides whether to retry at the Run level.
-- **Resource bounds.** Total input per invocation is bounded at
-  16 MiB: the SDK decoder bounds one SSE line (about 32 MiB), but
-  a single SSE event may span arbitrarily many lines and a stream
-  arbitrarily many events, so the line bound alone cannot bound an
-  invocation. Exceeding the budget fails the invocation with an
-  explicit limit error, not a fabricated clean EOF. One tool call's
-  accumulated arguments are bounded at 1 MiB, matching the engine's
-  parameter limit; only the accumulated byte count is retained (the
-  engine assembles the text), and larger arguments fail the
-  invocation as an ordinary error. At most 64 tool calls are
-  accepted per invocation. These are adapter-local limits; they are
-  not the Kernel's tool-rejection or Run-limit semantics.
+- **Resource bounds.** Total response body per invocation is
+  bounded at 16 MiB, enforced by SDK response middleware before
+  the SDK reads the body, so the single budget covers error bodies
+  as well as SSE bodies: the SDK decoder bounds one SSE line
+  (about 32 MiB), but a single SSE event may span arbitrarily many
+  lines and a stream arbitrarily many events, so the line bound
+  alone cannot bound an invocation. Exceeding the budget fails the
+  invocation with an explicit limit error, not a fabricated clean
+  EOF. One tool call's accumulated arguments are bounded at 1 MiB,
+  matching the engine's parameter limit; only the accumulated byte
+  count is retained (the engine assembles the text), and larger
+  arguments fail the invocation as an ordinary error. At most 64
+  tool calls are accepted per invocation. The cumulative and
+  per-call limits are independent: 64 calls of 1 MiB of arguments
+  each would be 64 MiB, so a response that hits every per-call
+  maximum is rejected by the cumulative bound first. These are
+  adapter-local limits; they are not the Kernel's tool-rejection
+  or Run-limit semantics.
 - **No compatibility claim for untested providers.** The adapter
   is verified against deterministic local fixtures, not against
   every OpenAI-compatible endpoint. A provider that deviates from
@@ -203,9 +216,11 @@ go test ./adapters/openai/ ./tests/integration/openai/
 
 `adapters/openai/` holds the unit and fixture tests (request
 mapping, exact schema numbers, streaming normalization, strict
-wire validation, usage presence and merge, failure notices,
-independent `Next` cancellation, close, resource limits,
-environment isolation, error classification).
+wire validation, usage presence and merge, completed Usage
+ownership, failure notices, independent `Next` cancellation,
+cancellation at queued and decoder-end boundaries, close, resource
+limits including the error-body budget, environment isolation,
+error classification).
 `tests/integration/openai/` drives the real adapter through the
 public Kernel (`NewKernel` / `Start` / `Wait`) against a local
 test server: a text Run, a tool round trip, reversed tool-call
