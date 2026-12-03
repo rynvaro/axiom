@@ -830,8 +830,13 @@ func TestChatInterruptedWaitStopsLoop(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("run() = %v, want context.Canceled", err)
 		}
-		if got := out.String(); !strings.Contains(got, "error:") {
-			t.Errorf("loop output = %q, want the wait error reported", got)
+		// Either valid outcome is accepted: the wait may be
+		// interrupted (error display) or the Run may reach its
+		// terminal Cancelled result first (cancellation
+		// display). Which one wins is the Kernel's Wait select,
+		// not a host defect; both end the host.
+		if got := out.String(); !strings.Contains(got, "error:") && !strings.Contains(got, "Run cancelled.") {
+			t.Errorf("loop output = %q, want the interrupted wait or the terminal cancellation reported", got)
 		}
 		if got := strings.Count(out.String(), "You: "); got != 1 {
 			t.Errorf("loop output has %d prompts, want 1 (no second turn after the interrupted wait)", got)
@@ -875,6 +880,62 @@ func TestChatInterruptedWaitStopsLoop(t *testing.T) {
 			t.Errorf("provider requests = %d, want 0 (no turn started)", c)
 		}
 	})
+}
+
+// TestChatWaitTimeoutStopsLoop proves the unresolved-Wait path
+// with an independently expiring wait: the parent stays alive and
+// the Run stays blocked on the provider, so the only way the wait
+// ends is the host's short wait bound. The host then requests
+// cancellation and stops instead of starting another turn.
+func TestChatWaitTimeoutStopsLoop(t *testing.T) {
+	fixture := newFixtureServer(t, true)
+	exec := &countingCalculator{}
+	kernel := newTestKernel(t, fixture, exec)
+	var out bytes.Buffer
+	host := &chatHost{
+		kernel:    kernel,
+		agent:     testAgent(),
+		sessionID: "s1",
+		in:        strings.NewReader("Hello\n"),
+		out:       &out,
+		signals:   make(chan os.Signal, 2),
+		// Short wait bound: the Run stays blocked on the
+		// provider, so the wait must expire while the Run is
+		// still active. The parent context is never cancelled,
+		// which isolates the wait expiry from Run cancellation.
+		waitTimeout: 1 * time.Second,
+	}
+	done := make(chan error, 1)
+	go func() { done <- host.run(context.Background()) }()
+	// The provider request must be in flight before the wait
+	// bound expires; otherwise the test would prove nothing
+	// about the active Run.
+	waitFor(t, fixture.received, "the provider request to arrive")
+	// The expired wait requests cancellation, which releases
+	// the provider request; the loop stops instead of
+	// prompting for another turn.
+	waitFor(t, fixture.released, "the provider request to be released")
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the loop to stop on an expired wait")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("run() = %v, want context.DeadlineExceeded", err)
+	}
+	if got := out.String(); !strings.Contains(got, "error:") {
+		t.Errorf("loop output = %q, want the wait error reported", got)
+	}
+	if got := strings.Count(out.String(), "You: "); got != 1 {
+		t.Errorf("loop output has %d prompts, want 1 (no second turn after the expired wait)", got)
+	}
+	if c := fixture.count(); c != 1 {
+		t.Errorf("provider requests = %d, want 1 (no turn after the expired wait)", c)
+	}
+	if c := len(exec.snapshot()); c != 0 {
+		t.Errorf("executor calls = %d, want 0 (the calculator never ran)", c)
+	}
 }
 
 func TestChatLoop(t *testing.T) {

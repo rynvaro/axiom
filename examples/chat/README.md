@@ -86,7 +86,10 @@ never rendered as assistant text.
   starting another turn: the prior Run may still own the
   Session, so a further turn is not safe. The same applies when
   the host's parent context ends while waiting at the prompt:
-  the loop stops and reports the context error.
+  the loop stops and reports the context error. The host checks
+  parent cancellation deterministically before each prompt and
+  on input receipt, so an ended host never starts another turn
+  or reports EOF as a clean exit.
 - A failed input read (or a line over the 1 MiB bound) is an
   error, not a clean end of input: the loop stops and reports
   it instead of printing `Bye.` and exiting successfully.

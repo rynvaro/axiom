@@ -119,6 +119,12 @@ type chatHost struct {
 	// select never chooses it. main wires the real signal channel;
 	// tests drive it directly.
 	signals <-chan os.Signal
+	// waitTimeout bounds the host's wait for a Run's terminal
+	// result. A zero value selects the default waitTimeout.
+	// main sets the default explicitly; tests set a short bound
+	// to prove the unresolved-wait path without waiting out the
+	// production bound.
+	waitTimeout time.Duration
 }
 
 // lineResult is one line read from the input, or the end of it.
@@ -168,13 +174,24 @@ func (h *chatHost) readLines(out chan<- lineResult, done <-chan struct{}) {
 // unresolved host wait is different: the Run may still own the
 // Session, so the loop stops instead of starting another turn.
 // The same applies when the parent context ends while waiting at
-// the prompt: the loop stops and reports the context error.
+// the prompt: the loop stops and reports the context error. These
+// checks are deterministic: the loop tests the parent before each
+// prompt and on input receipt, so a buffered EOF can never win
+// over an ended parent by select chance.
 func (h *chatHost) run(ctx context.Context) error {
 	lines := make(chan lineResult, 1)
 	done := make(chan struct{})
 	defer close(done)
 	go h.readLines(lines, done)
 	for {
+		// Check the parent before prompting: after a terminal
+		// cancelled turn the parent may already be done while
+		// an EOF is also buffered, and select would choose
+		// between them at random. The explicit check makes the
+		// cancelled exit deterministic.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fmt.Fprint(h.out, "You: ")
 		select {
 		case <-ctx.Done():
@@ -187,6 +204,12 @@ func (h *chatHost) run(ctx context.Context) error {
 			fmt.Fprintln(h.out, "Bye.")
 			return nil
 		case res := <-lines:
+			// The parent may have ended while this line was in
+			// flight; an ended host must not start a turn or
+			// report EOF as a clean exit.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// Check the scanner error before EOF: a failed
 			// read (or an oversized line) is an error, not a
 			// clean end of input.
@@ -272,7 +295,11 @@ type waitOutcome struct {
 // status; the interrupt never fabricates an answer and never exits
 // the loop.
 func (h *chatHost) waitForResult(ctx context.Context, handle axiom.RunHandle) (domain.RunResult, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+	timeout := h.waitTimeout
+	if timeout <= 0 {
+		timeout = waitTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	done := make(chan waitOutcome, 1)
 	go func() {
@@ -387,12 +414,13 @@ func main() {
 	defer signal.Stop(sigCh)
 	fmt.Fprintln(os.Stdout, "Axiom chat. Type a message per line; 'exit' or Ctrl-D ends the session. Ctrl-C during a run cancels it.")
 	host := &chatHost{
-		kernel:    kernel,
-		agent:     agent,
-		sessionID: sessionID,
-		in:        os.Stdin,
-		out:       os.Stdout,
-		signals:   sigCh,
+		kernel:      kernel,
+		agent:       agent,
+		sessionID:   sessionID,
+		in:          os.Stdin,
+		out:         os.Stdout,
+		signals:     sigCh,
+		waitTimeout: waitTimeout,
 	}
 	if err := host.run(context.Background()); err != nil {
 		log.Fatalf("chat: %v", err)
