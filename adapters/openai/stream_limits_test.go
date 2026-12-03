@@ -47,6 +47,7 @@ func TestStreamInputLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream() = %v, want nil", err)
 	}
+	defer func() { _ = s.Close() }()
 	_, err = s.Next(context.Background())
 	if !errors.Is(err, errInputLimit) {
 		t.Fatalf("Next() = %v, want %v", err, errInputLimit)

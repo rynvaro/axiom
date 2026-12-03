@@ -84,6 +84,10 @@ func startTestStream(t *testing.T, ctx context.Context, body string) model.Strea
 	if err != nil {
 		t.Fatalf("Stream() = %v, want nil", err)
 	}
+	// Register cleanup immediately after acquiring the stream, so
+	// a failed assertion below cannot leave the request hanging
+	// when the test server closes.
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
@@ -121,6 +125,44 @@ func TestStreamTextDeltasAndUsage(t *testing.T) {
 	}
 	if got := *last.Usage.TotalTokens; got != 15 {
 		t.Errorf("TotalTokens = %d, want 15", got)
+	}
+}
+
+func TestStreamCompletedUsageOwnership(t *testing.T) {
+	body := chunk("chatcmpl-1", `{"content":"hi"}`, `"stop"`) +
+		usageFrame(`{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}`) +
+		doneFrame
+	s := startTestStream(t, context.Background(), body)
+	events, err := drainEvents(t, context.Background(), s)
+	if err != nil {
+		t.Fatalf("drainEvents() = %v, want nil", err)
+	}
+	completed := events[len(events)-1]
+	if completed.Kind != model.ModelEventCompleted {
+		t.Fatalf("last event = %#v, want completed", completed)
+	}
+	if completed.Usage == nil || !usageEqual(completed.Usage, &domain.Usage{InputTokens: int64Ptr(10), OutputTokens: int64Ptr(5), TotalTokens: int64Ptr(15)}) {
+		t.Fatalf("completed usage = %#v, want 10/5/15", completed.Usage)
+	}
+	// The completed event owns its usage: the caller may mutate
+	// the returned counts, and the stream must retain nothing
+	// that could observe it.
+	*completed.Usage.InputTokens = 999
+	st, ok := s.(*stream)
+	if !ok {
+		t.Fatalf("stream = %T, want *stream", s)
+	}
+	if st.usage != nil {
+		t.Errorf("stream retains usage = %#v, want nil after transfer", st.usage)
+	}
+	if n := cap(st.pending); n > 0 {
+		if slot := st.pending[:n][0]; slot != (model.Event{}) {
+			t.Errorf("popped queue slot retains %#v, want the zero event", slot)
+		}
+	}
+	// The transfer changed ownership, not the terminal state.
+	if _, err := s.Next(context.Background()); err != io.EOF {
+		t.Errorf("Next() after completed = %v, want io.EOF", err)
 	}
 }
 

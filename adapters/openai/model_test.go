@@ -159,6 +159,45 @@ func TestModelRetriesDisabled(t *testing.T) {
 	}
 }
 
+func TestModelErrorBodyOverLimit(t *testing.T) {
+	// A large error body must fail with the input-limit error,
+	// not a provider error: the budget is enforced by response
+	// middleware before the SDK reads the error body, so the
+	// bound cannot be bypassed by a non-2xx response. No body
+	// bytes or SDK diagnostics leak into the error.
+	requestDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(requestDone)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(500)
+		flusher, _ := w.(http.Flusher)
+		chunk := strings.Repeat("x", 1<<20)
+		for i := 0; i < 20; i++ {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+			flusher.Flush()
+			select {
+			case <-req.Context().Done():
+				return
+			default:
+			}
+		}
+	}))
+	defer server.Close()
+	m := newTestModel(t, server.URL)
+	_, err := m.Stream(context.Background(), model.Request{
+		ModelRef: "gpt-4o-mini",
+		Messages: []domain.Message{{ID: "m1", Role: domain.MessageRoleUser, Text: "Hi."}},
+	})
+	if !errors.Is(err, errInputLimit) {
+		t.Fatalf("Stream() = %v, want %v", err, errInputLimit)
+	}
+	// The request was released: the server stopped serving it
+	// instead of writing the rest of the over-limit body.
+	waitFor(t, requestDone, "the provider request to end")
+}
+
 func TestModelBaseURLPathPrefix(t *testing.T) {
 	recorder := &requestRecorder{}
 	server := httptest.NewServer(recorder.serve(200, "data: [DONE]\n\n"))
