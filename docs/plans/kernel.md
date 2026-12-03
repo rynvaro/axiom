@@ -68,6 +68,27 @@ Design questions:
 
 Acceptance direction: a minimal reviewed contract plus one representative policy (such as bounded history selection) proving the extension works. Summarization algorithms, embeddings, RAG and long-term memory backends remain outside the Kernel; no full memory subsystem is authorized here.
 
+### A4. Examples and integration validation
+
+Keep runnable examples outside the Kernel. The following is an explicit example backlog, not a commitment to create all directories immediately.
+
+| Example | Status / priority | Purpose and acceptance direction |
+| --- | --- | --- |
+| [`examples/calculator/`](../../examples/calculator/) | Implemented | Offline, deterministic model → tool → model run using the public API and an actual tool execution. Retain as a regression example with no provider credentials. |
+| `examples/chat/` | Planned / P0 | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
+| `examples/streaming/` | Planned / P0 | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
+| `examples/http-sse/` | Candidate / P1 | Minimal host-side HTTP/SSE bridge demonstrating event forwarding, disconnect/cancellation policy and final outcome handling. No HTTP server dependency in the Kernel. |
+
+```text
+examples/
+├── calculator/    # Implemented: offline tool execution
+├── chat/          # P0: real model and multi-turn Session
+├── streaming/     # P0: live text and execution events
+└── http-sse/      # P1 candidate: HTTP/SSE integration
+```
+
+Chat and streaming both depend on the real model adapter in A1 and exercise the real-consumer goals in A2. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include bilingual run instructions, configuration and limitations, deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
+
 ## 4. Stage B — durable execution and control
 
 ### B1. Durable state, checkpoint and ownership contracts
