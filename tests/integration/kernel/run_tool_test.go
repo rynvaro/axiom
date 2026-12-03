@@ -619,9 +619,9 @@ func TestInterleavedToolArgumentsAssembled(t *testing.T) {
 	kernel := mustKernel(t,
 		newScriptedModel(
 			[]scriptStep{
-				scriptCallStart("call-A", "calculator"),
+				scriptCallStart("call-A", "calculator", 0),
 				scriptArgsDelta("call-A", `{"a":2,`),
-				scriptCallStart("call-B", "calculator"),
+				scriptCallStart("call-B", "calculator", 1),
 				scriptArgsDelta("call-B", `{"a":3,`),
 				scriptArgsDelta("call-A", `"b":2}`),
 				scriptArgsDelta("call-B", `"b":4}`),
@@ -636,7 +636,7 @@ func TestInterleavedToolArgumentsAssembled(t *testing.T) {
 	if result.Status != domain.RunStatusCompleted {
 		t.Fatalf("Run status = %v, want completed", result.Status)
 	}
-	// Both calls executed in first-announcement order, each with
+	// Both calls executed in declared ordinal order, each with
 	// its own fully assembled arguments.
 	calls := executor.Calls()
 	if len(calls) != 2 || calls[0].ID != "call-A" || calls[1].ID != "call-B" {

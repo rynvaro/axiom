@@ -14,7 +14,7 @@ import (
 )
 
 // modelResponse is one assembled model response: the complete text,
-// the tool calls in first-announcement order, the reported usage
+// the tool calls in declared ordinal order, the reported usage
 // (nil when the provider reported none), and the finish reason.
 // Fragments are never executed; only a complete, validated response
 // reaches this struct.
@@ -150,20 +150,27 @@ func (r *runState) buildRequest() model.Request {
 // error it returns a runFailure. A Run context end takes precedence
 // over apparent success or model failure: when the Run context ended,
 // the outcome is the context outcome, not the model error.
+// pendingCall is the per-call state of one announced tool call:
+// its declared ordinal, its identity, and the argument fragments
+// accumulated so far. Calls are keyed by CallID, so interleaved
+// fragments for different calls resolve independently of arrival
+// order; the declared order is fixed only at completion, when the
+// calls are materialized by Ordinal.
+type pendingCall struct {
+	ordinal int
+	call    domain.ToolCall
+	args    *strings.Builder
+}
+
 func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, stepID, msgID string) (*modelResponse, *runFailure) {
 	defer stream.Close()
 	resp := &modelResponse{stepID: stepID, msgID: msgID}
 	var text strings.Builder
-	announced := make(map[string]int)
-	// One argument builder per announced call: fragments are
-	// appended as they arrive and materialized once, when the
-	// response completes. The slice holds pointers: appending to
-	// the slice copies its elements, and a strings.Builder that
-	// has been written to must never be copied by value
-	// ("strings: illegal use of non-zero Builder copied by
-	// value"), which an interleaved stream would trigger when
-	// the slice grows.
-	argBuilders := make([]*strings.Builder, 0)
+	pending := make(map[string]*pendingCall)
+	// ordinals maps a declared ordinal to the CallID that claimed
+	// it, so a second distinct call claiming the same ordinal is
+	// rejected at announcement.
+	ordinals := make(map[int]string)
 	for {
 		// Check context before initiating each Next, not only
 		// after it returns: Stream may return a stream after its
@@ -234,26 +241,38 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 				_ = r.usage.Add(nil)
 				return nil, protocolFailure(r.ref, "model announced a tool call without an ID or name")
 			}
-			if _, duplicate := announced[ev.CallID]; duplicate {
+			if _, duplicate := pending[ev.CallID]; duplicate {
 				_ = r.usage.Add(nil)
 				return nil, protocolFailure(r.ref, "model announced a duplicate tool call ID")
 			}
-			announced[ev.CallID] = len(resp.calls)
-			resp.calls = append(resp.calls, domain.ToolCall{ID: ev.CallID, Name: ev.ToolName})
-			argBuilders = append(argBuilders, new(strings.Builder))
+			if ev.Ordinal < 0 {
+				_ = r.usage.Add(nil)
+				return nil, protocolFailure(r.ref, "model announced a tool call with a negative ordinal")
+			}
+			if _, duplicate := ordinals[ev.Ordinal]; duplicate {
+				_ = r.usage.Add(nil)
+				return nil, protocolFailure(r.ref, "model announced two tool calls with the same ordinal")
+			}
+			// A larger ordinal arriving before smaller ones is
+			// valid: arrival order does not determine execution
+			// order, and a missing position is only an error at
+			// completion, when the dense set is checked.
+			ordinals[ev.Ordinal] = ev.CallID
+			pending[ev.CallID] = &pendingCall{
+				ordinal: ev.Ordinal,
+				call:    domain.ToolCall{ID: ev.CallID, Name: ev.ToolName},
+				args:    new(strings.Builder),
+			}
 		case model.ModelEventToolArgumentsDelta:
-			idx, ok := announced[ev.CallID]
+			call, ok := pending[ev.CallID]
 			if !ok {
 				_ = r.usage.Add(nil)
 				return nil, protocolFailure(r.ref, "model sent arguments for an unannounced tool call")
 			}
-			argBuilders[idx].WriteString(ev.ArgumentsDelta)
+			call.args.WriteString(ev.ArgumentsDelta)
 		case model.ModelEventCompleted:
 			resp.finish = ev.FinishReason
 			resp.usage = ev.Usage
-			for i := range resp.calls {
-				resp.calls[i].Arguments = argBuilders[i].String()
-			}
 			if err := r.usage.Add(ev.Usage); err != nil {
 				var runErr *domain.RunError
 				if errors.As(err, &runErr) {
@@ -283,13 +302,38 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 				}
 				return nil, modelFailure(r.ref, "model invocation ended: content filter")
 			case model.FinishReasonStop:
-				if len(resp.calls) != 0 || text.Len() == 0 {
+				if len(pending) != 0 || text.Len() == 0 {
 					return nil, protocolFailure(r.ref, "model stop response must have text and no tool calls")
 				}
 			case model.FinishReasonToolCalls:
-				if len(resp.calls) == 0 {
+				if len(pending) == 0 {
 					return nil, protocolFailure(r.ref, "model tool_calls response must have at least one call")
 				}
+				// Materialize the calls in declared ordinal
+				// order. The list is allocated from the actual
+				// number of announced calls, never from an
+				// untrusted ordinal, so a huge ordinal cannot
+				// inflate the allocation. Each ordinal is
+				// bounds-checked before indexing. Uniqueness
+				// was enforced at announcement (one CallID per
+				// ordinal), so n distinct in-range ordinals are
+				// exactly the dense set 0..n-1; no separate
+				// density check is needed. A missing position
+				// (for example ordinals {0,2} with n=2) or an
+				// out-of-range ordinal fails here, after the
+				// completed event's usage was counted above:
+				// no tools execute and no partial assistant
+				// message is committed.
+				n := len(pending)
+				ordered := make([]domain.ToolCall, n)
+				for _, call := range pending {
+					if call.ordinal < 0 || call.ordinal >= n {
+						return nil, protocolFailure(r.ref, "model tool_calls response has a missing or out-of-range tool call ordinal")
+					}
+					call.call.Arguments = call.args.String()
+					ordered[call.ordinal] = call.call
+				}
+				resp.calls = ordered
 			}
 			resp.text = text.String()
 			if err := r.assistantMessage(resp).Validate(); err != nil {
@@ -305,7 +349,7 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 
 // assistantMessage builds the assistant message for a validated
 // model response: the preassigned message ID, the producing model
-// step, the assembled text, and the calls in first-announcement
+// step, the assembled text, and the calls in declared ordinal
 // order.
 func (r *runState) assistantMessage(resp *modelResponse) domain.Message {
 	return domain.Message{

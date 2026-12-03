@@ -54,7 +54,10 @@ const (
 	// ModelEventTextDelta is a fragment of assistant text.
 	ModelEventTextDelta EventKind = "text_delta"
 	// ModelEventToolCallStart announces a tool call, before its
-	// arguments arrive.
+	// arguments arrive. The announcement carries the call's
+	// declared logical position (see Event.Ordinal); it does not
+	// by itself fix execution order, which the engine derives
+	// from Ordinal at completion.
 	ModelEventToolCallStart EventKind = "tool_call_start"
 	// ModelEventToolArgumentsDelta is a fragment of a tool call's JSON
 	// arguments.
@@ -119,6 +122,20 @@ type Event struct {
 	CallID string
 	// ToolName is the requested tool name, for tool_call_start events.
 	ToolName string
+	// Ordinal is the zero-based logical position of the tool call
+	// within one model invocation, for tool_call_start events.
+	// It declares execution order: the engine executes, persists,
+	// and reports the invocation's calls in ascending Ordinal
+	// order, not in stream arrival order. CallID remains the
+	// fragment-correlation identity and is not replaced by
+	// Ordinal. A successful tool_calls completion requires a
+	// unique dense ordinal set 0..n-1 over the announced calls;
+	// a negative, duplicate, or out-of-range ordinal is a
+	// protocol error. Adapters map the provider's declared
+	// position to Ordinal; for protocols without a separate
+	// declared position, the adapter assigns declaration order
+	// explicitly. Ordinal is meaningless on other event kinds.
+	Ordinal int
 	// ArgumentsDelta is a fragment of the tool call's JSON arguments,
 	// for tool_arguments_delta events.
 	ArgumentsDelta string

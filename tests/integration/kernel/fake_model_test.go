@@ -93,9 +93,11 @@ func scriptTextDelta(text string) scriptStep {
 	return scriptEventStep(model.Event{Kind: model.ModelEventTextDelta, TextDelta: text})
 }
 
-// scriptCallStart scripts one tool-call announcement.
-func scriptCallStart(id, name string) scriptStep {
-	return scriptEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: id, ToolName: name})
+// scriptCallStart scripts one tool-call announcement with its
+// declared ordinal: the zero-based logical position of the call
+// within this invocation.
+func scriptCallStart(id, name string, ordinal int) scriptStep {
+	return scriptEventStep(model.Event{Kind: model.ModelEventToolCallStart, CallID: id, ToolName: name, Ordinal: ordinal})
 }
 
 // scriptArgsDelta scripts one fragment of a call's JSON arguments.
@@ -121,11 +123,12 @@ func scriptStopResponse(text string, usage *domain.Usage) []scriptStep {
 // the given calls, in declared order. Each call's arguments are
 // emitted in two fragments, so assembly by CallID is exercised.
 // The calls carry their IDs and names; Arguments holds the complete
-// JSON text to split. The completed event carries usage when given.
+// JSON text to split. Each call's ordinal is its position in the
+// input slice. The completed event carries usage when given.
 func scriptToolCallsResponse(usage *domain.Usage, calls ...domain.ToolCall) []scriptStep {
 	steps := make([]scriptStep, 0, len(calls)*3+1)
-	for _, call := range calls {
-		steps = append(steps, scriptCallStart(call.ID, call.Name))
+	for i, call := range calls {
+		steps = append(steps, scriptCallStart(call.ID, call.Name, i))
 		half := len(call.Arguments) / 2
 		steps = append(steps, scriptArgsDelta(call.ID, call.Arguments[:half]))
 		steps = append(steps, scriptArgsDelta(call.ID, call.Arguments[half:]))
