@@ -2,7 +2,7 @@
 
 [Issue #34](https://github.com/rynvaro/axiom/issues/34) · [A1 adapter integration](https://github.com/rynvaro/axiom/issues/30)
 
-**Status: Proposed — pending final maintainer review.** The sentinel direction and two semantic clarifications were selected in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383189724). This design-only document does not authorize implementation or claim that the API already exists.
+**Status: Accepted — implementation pending.** The maintainer accepted the design in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290) following the [PR #35 review](https://github.com/rynvaro/axiom/pull/35#pullrequestreview-6172932408). Implementation requires a separate scoped issue and reviewed PR. This document does not claim that the API already exists.
 
 ## 1. Context and decision criteria
 
@@ -66,7 +66,7 @@ The protocol signal must not be used for every provider error. An in-band provid
 
 ### 3.2 Engine integration
 
-Recognize errors.Is(err, model.ErrProtocol) at both existing model error boundaries, after the current context-precedence checks. In the Next path preserve genuine premature EOF handling and its existing diagnostic. A sentinel-matching error maps to the existing protocolFailure mechanism with a fixed safe message such as "model protocol violation"; never forward the adapter's raw error text or arbitrary domain.RunError category. Keep the existing Run/Step correlation and failure/terminal commit path.
+Recognize errors.Is(err, model.ErrProtocol) at both existing model error boundaries, after the current context-precedence checks. In the Next path preserve genuine premature EOF handling and its existing diagnostic before checking the sentinel; check the sentinel where the generic model_error would otherwise be produced. Adapters must not conflate EOF and the sentinel; if an error matches both, the existing Next EOF branch wins. A sentinel-matching error maps to the existing protocolFailure mechanism with a fixed safe message such as "model protocol violation"; never forward the adapter's raw error text or arbitrary domain.RunError category. Keep the existing Run/Step correlation and failure/terminal commit path.
 
 No change to method signatures, normal response processing, execution ownership, context hierarchy or failure-history publication. Do not import the adapter or SDK from any Kernel package.
 
@@ -102,7 +102,7 @@ Review the code and its docs together before merge. The English and Simplified C
 
 ## 6. Decision and exclusions
 
-Pending final maintainer review of this proposal. An accepted design is not itself implementation evidence. Record the acceptance explicitly before opening the implementation issue.
+Accepted by the maintainer in [Issue #34](https://github.com/rynvaro/axiom/issues/34#issuecomment-7383336290). Adopt the narrow sentinel, explicit protocol-error semantic extension and unknown-Usage rule in section 3, including the Next EOF-before-sentinel ordering. The English-only proposal/ADR language policy is also accepted. An accepted design is not implementation evidence; follow section 5 in a separate scoped implementation issue after this design PR merges.
 
 Non-goals: broader error taxonomy or diagnostic passthrough, new usage reporting channel, changes to public method signatures or Run state, retry/recovery, context hooks, provider transport implementation, release, or CI. The initial adapter's FailureNotices and ModelRef validation stay adapter-local.
 
