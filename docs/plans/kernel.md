@@ -44,7 +44,7 @@ Context and durable-execution design can be discussed independently after the re
 
 ### A0. Extract the private execution engine (first task, P0)
 
-**Direction selected by the maintainer:** adopt the private-engine layout (Alternative B in the recent root-layout discussion, not Alternative B of proposal 0002) now, before real-model integration or new execution mechanisms. This activates the optional `internal/execution` boundary already contemplated by [proposal 0002](../proposals/0002-package-architecture.md); the accepted shared-domain and focused-port architecture remains intact.
+**Direction selected by the maintainer:** adopt the private-engine layout now, before real-model integration or new execution mechanisms. This activates the optional `internal/execution` boundary already contemplated by [proposal 0002](../proposals/0002-package-architecture.md); the accepted shared-domain and focused-port architecture remains intact.
 
 The root package currently contains public API and the complete single-Run implementation. Isolate the latter so future Context, Checkpoint, Resume and execution-control changes can evolve without crowding the public entry point. This is a behavior-preserving refactor, not a new runtime facade or a redesign of the execution loop.
 
@@ -71,6 +71,8 @@ axiom/
 ├── store/
 └── examples/
 ```
+
+The two `run_handle.go` files intentionally share a responsibility-based name but belong to different Go packages: the root file declares the canonical public `RunHandle` interface, while the internal file contains the concrete handle implementation. The root receives the concrete handle through a narrow internal entry point and returns it as `RunHandle`; the implementation does not import the root interface. The file tree illustrates implementation responsibilities; it omits tests, which remain organized by the boundary they verify.
 
 Scope and constraints:
 - Root `axiom` retains `Kernel`, `NewKernel`, `Start`, `GetRun` and the single canonical `RunHandle` interface. Preserve their existing signatures, import paths, returned errors and behavioral contracts. No consumer should need to import `internal/execution`.

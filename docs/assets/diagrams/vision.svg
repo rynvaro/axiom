@@ -16,7 +16,8 @@
       <text x="180" y="30">RDMA Agent</text>
       <text x="298" y="30">Other Agent</text>
     </g>
-    <path d="M62 45V55H298V45 M180 45V78" stroke="#8293A6" stroke-width="1.2" fill="none" marker-end="url(#arrow)"/>
+    <path d="M62 45V55H298V45" stroke="#8293A6" stroke-width="1.2" fill="none"/>
+    <path d="M180 45V78" stroke="#8293A6" stroke-width="1.2" fill="none" marker-end="url(#arrow)"/>
     <text x="188" y="70" font-size="8.5" fill="#54677C">Compose as needed</text>
     <rect x="7" y="80" width="346" height="434" rx="9" fill="#F3F7FC" stroke="#7395C2" stroke-dasharray="5 3"/>
     <text x="19" y="100" font-size="13" font-weight="700" fill="#426EAA">Axiom Project</text>
