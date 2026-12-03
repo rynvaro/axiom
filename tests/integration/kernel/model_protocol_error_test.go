@@ -35,7 +35,7 @@ func TestModelProtocolErrorFromStream(t *testing.T) {
 				t.Errorf("Run failure message = %q, want the fixed safe message", result.Failure.Message)
 			}
 			// The attempt counts, but no usage is reported.
-			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 || result.Usage.Output.KnownSum != 0 || result.Usage.Output.ReportedInvocations != 0 {
+			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 || result.Usage.Output.KnownSum != 0 || result.Usage.Output.ReportedInvocations != 0 || result.Usage.Total.KnownSum != 0 || result.Usage.Total.ReportedInvocations != 0 {
 				t.Errorf("usage = %+v, want 1 invocation with unknown usage", result.Usage)
 			}
 			if executor.CallCount() != 0 {
@@ -102,7 +102,7 @@ func TestModelProtocolErrorFromNext(t *testing.T) {
 				t.Errorf("Run failure message = %q, want the fixed safe message", result.Failure.Message)
 			}
 			// The attempt counts, but no usage is reported.
-			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 {
+			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 || result.Usage.Output.KnownSum != 0 || result.Usage.Output.ReportedInvocations != 0 || result.Usage.Total.KnownSum != 0 || result.Usage.Total.ReportedInvocations != 0 {
 				t.Errorf("usage = %+v, want 1 invocation with unknown usage", result.Usage)
 			}
 			if executor.CallCount() != 0 {
@@ -237,68 +237,155 @@ func TestArbitraryRunErrorFromModelRemainsModelError(t *testing.T) {
 	}
 }
 
-func TestModelProtocolErrorCancellationPrecedence(t *testing.T) {
-	mem := memory.New()
-	gate := newScriptGate()
-	kernel := mustKernel(t,
-		newScriptedModel([]scriptStep{scriptGateStep(gate), scriptErrorStep(model.ErrProtocol)}),
-		newScriptedRegistry(), mem)
+// sentinelAfterTermination is a model whose chosen boundary returns
+// model.ErrProtocol only after the invocation context has ended, so a
+// test can prove context precedence wins over a sentinel that
+// genuinely arrives while the context is terminated. The same type
+// serves as both model and stream: for the "stream" boundary, Stream
+// itself waits and returns the sentinel; for the "next" boundary,
+// Stream returns the fake as its stream and Next waits and returns
+// the sentinel. The entered and returned channels prove the targeted
+// boundary was reached and the sentinel was actually returned, and
+// Close is counted so stream cleanup can be asserted.
+type sentinelAfterTermination struct {
+	boundary   string
+	entered    chan struct{}
+	returned   chan struct{}
+	once       sync.Once
+	mu         sync.Mutex
+	closeCalls int
+}
 
-	parent, cancelParent := context.WithCancel(context.Background())
-	handle, err := kernel.Start(parent, testRequest(testAgent(), "hi"))
-	if err != nil {
-		t.Fatalf("Start should not fail: %v", err)
-	}
-	select {
-	case <-gate.Entered():
-	case <-time.After(testTimeout):
-		t.Fatal("Run did not reach the model gate")
-	}
-	// Cancel while the model step is Running: the cancellation
-	// must win over the sentinel error the stream would return
-	// after the gate.
-	cancelParent()
-	gate.Release()
-	result := waitResult(t, handle)
-	if result.Status != domain.RunStatusCancelled || result.Failure == nil || result.Failure.Code != domain.ErrorCancelled {
-		t.Fatalf("Run result = %+v, want cancelled", result)
-	}
-	if result.Usage.ModelInvocations != 1 {
-		t.Errorf("ModelInvocations = %d, want 1 (the attempt counts)", result.Usage.ModelInvocations)
+func newSentinelAfterTermination(boundary string) *sentinelAfterTermination {
+	return &sentinelAfterTermination{
+		boundary: boundary,
+		entered:  make(chan struct{}),
+		returned: make(chan struct{}),
 	}
 }
 
-// timeoutSentinelStream waits for its invocation context to end,
-// then returns the protocol sentinel: the invocation timeout must
-// win over the sentinel.
-type timeoutSentinelStream struct{}
+func (m *sentinelAfterTermination) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
+	if m.boundary == "stream" {
+		close(m.entered)
+		<-ctx.Done()
+		close(m.returned)
+		return nil, model.ErrProtocol
+	}
+	return m, nil
+}
 
-func (s *timeoutSentinelStream) Next(ctx context.Context) (model.Event, error) {
+func (m *sentinelAfterTermination) Next(ctx context.Context) (model.Event, error) {
+	m.once.Do(func() { close(m.entered) })
 	<-ctx.Done()
+	close(m.returned)
 	return model.Event{}, model.ErrProtocol
 }
 
-func (s *timeoutSentinelStream) Close() error { return nil }
-
-type timeoutSentinelModel struct{}
-
-func (m *timeoutSentinelModel) Stream(ctx context.Context, request model.Request) (model.Stream, error) {
-	return &timeoutSentinelStream{}, nil
+func (m *sentinelAfterTermination) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closeCalls++
+	return nil
 }
 
-func TestModelProtocolErrorInvocationTimeoutPrecedence(t *testing.T) {
-	mem := memory.New()
-	kernel := mustKernel(t, &timeoutSentinelModel{}, newScriptedRegistry(), mem)
+func (m *sentinelAfterTermination) CloseCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closeCalls
+}
 
-	req := testRequest(testAgent(), "hi")
-	req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 30 * time.Second, InvocationTimeout: 50 * time.Millisecond}
-	handle := mustStart(t, kernel, req)
-	result := waitResult(t, handle)
-	if result.Status != domain.RunStatusFailed || result.Failure == nil || result.Failure.Code != domain.ErrorModel {
-		t.Fatalf("Run result = %+v, want failed with model_error", result)
+func TestModelProtocolErrorContextPrecedence(t *testing.T) {
+	// Each case drives one termination (Run cancellation, parent
+	// deadline, Run timeout, invocation-only timeout) against one
+	// model boundary (Stream or Next). The fake returns the sentinel
+	// only after the invocation context has ended, so the test
+	// proves context precedence wins over a sentinel that genuinely
+	// arrives while the context is terminated. No sleeps order the
+	// steps: entry and return are signaled, and terminations fire
+	// on their own timers or an explicit cancel.
+	cases := []struct {
+		name       string
+		boundary   string
+		terminate  string
+		wantStatus domain.RunStatus
+		wantCode   domain.ErrorCode
+		wantMsg    string
+	}{
+		{"stream/cancel", "stream", "cancel", domain.RunStatusCancelled, domain.ErrorCancelled, "run cancelled"},
+		{"next/cancel", "next", "cancel", domain.RunStatusCancelled, domain.ErrorCancelled, "run cancelled"},
+		{"stream/parent-deadline", "stream", "parent-deadline", domain.RunStatusFailed, domain.ErrorLimitExceeded, "run deadline exceeded"},
+		{"next/parent-deadline", "next", "parent-deadline", domain.RunStatusFailed, domain.ErrorLimitExceeded, "run deadline exceeded"},
+		{"stream/run-timeout", "stream", "run-timeout", domain.RunStatusFailed, domain.ErrorLimitExceeded, "run deadline exceeded"},
+		{"next/run-timeout", "next", "run-timeout", domain.RunStatusFailed, domain.ErrorLimitExceeded, "run deadline exceeded"},
+		{"stream/invocation-timeout", "stream", "invocation-timeout", domain.RunStatusFailed, domain.ErrorModel, "model invocation timed out"},
+		{"next/invocation-timeout", "next", "invocation-timeout", domain.RunStatusFailed, domain.ErrorModel, "model invocation timed out"},
 	}
-	if result.Failure.Message != "model invocation timed out" {
-		t.Errorf("Run failure message = %q, want the timeout reason", result.Failure.Message)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.New()
+			fake := newSentinelAfterTermination(tc.boundary)
+			kernel := mustKernel(t, fake, newScriptedRegistry(), mem)
+
+			req := testRequest(testAgent(), "hi")
+			parent := context.Background()
+			var cancel context.CancelFunc
+			switch tc.terminate {
+			case "cancel":
+				parent, cancel = context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+			case "parent-deadline":
+				parent, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+				t.Cleanup(cancel)
+			case "run-timeout":
+				req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 50 * time.Millisecond}
+			case "invocation-timeout":
+				req.Limits = &domain.RunLimits{MaxSteps: 10, Timeout: 30 * time.Second, InvocationTimeout: 50 * time.Millisecond}
+			}
+			handle, err := kernel.Start(parent, req)
+			if err != nil {
+				t.Fatalf("Start should not fail: %v", err)
+			}
+			// Wait for the fake to reach the targeted boundary.
+			select {
+			case <-fake.entered:
+			case <-time.After(testTimeout):
+				t.Fatal("Run did not reach the model boundary")
+			}
+			// For cancellation, end the context now; the other
+			// terminations fire on their own timers.
+			if tc.terminate == "cancel" {
+				cancel()
+			}
+			// Wait for the fake to actually return the sentinel:
+			// the test must prove the boundary was reached with
+			// the context ended, not merely that the Run ended.
+			select {
+			case <-fake.returned:
+			case <-time.After(testTimeout):
+				t.Fatal("fake did not return the sentinel")
+			}
+			result := waitResult(t, handle)
+			if result.Status != tc.wantStatus || result.Failure == nil || result.Failure.Code != tc.wantCode {
+				t.Fatalf("Run result = %+v, want %v with %v", result, tc.wantStatus, tc.wantCode)
+			}
+			if result.Failure.Message != tc.wantMsg {
+				t.Errorf("Run failure message = %q, want %q", result.Failure.Message, tc.wantMsg)
+			}
+			// The attempt counts once with unknown usage, even
+			// though the sentinel arrived.
+			if result.Usage.ModelInvocations != 1 || result.Usage.Input.KnownSum != 0 || result.Usage.Input.ReportedInvocations != 0 || result.Usage.Output.KnownSum != 0 || result.Usage.Output.ReportedInvocations != 0 || result.Usage.Total.KnownSum != 0 || result.Usage.Total.ReportedInvocations != 0 {
+				t.Errorf("usage = %+v, want 1 invocation with unknown usage", result.Usage)
+			}
+			// A stream acquired for the Next boundary is released;
+			// the Stream boundary acquires no stream.
+			if tc.boundary == "next" {
+				if fake.CloseCalls() != 1 {
+					t.Errorf("stream Close calls = %d, want 1", fake.CloseCalls())
+				}
+			} else if fake.CloseCalls() != 0 {
+				t.Errorf("stream Close calls = %d, want 0 (no stream was acquired)", fake.CloseCalls())
+			}
+		})
 	}
 }
 
@@ -326,7 +413,7 @@ func TestModelProtocolErrorPreservesEarlierUsage(t *testing.T) {
 	}
 	// The first round's reported usage stays intact; the failed
 	// second invocation counts once with unknown usage.
-	if result.Usage.ModelInvocations != 2 || result.Usage.Input.KnownSum != 10 || result.Usage.Input.ReportedInvocations != 1 || result.Usage.Output.KnownSum != 5 || result.Usage.Total.KnownSum != 15 {
+	if result.Usage.ModelInvocations != 2 || result.Usage.Input.KnownSum != 10 || result.Usage.Input.ReportedInvocations != 1 || result.Usage.Output.KnownSum != 5 || result.Usage.Output.ReportedInvocations != 1 || result.Usage.Total.KnownSum != 15 || result.Usage.Total.ReportedInvocations != 1 {
 		t.Errorf("usage = %+v, want 2 invocations with input 10, output 5, total 15 from the first round", result.Usage)
 	}
 	if executor.CallCount() != 1 {
