@@ -34,6 +34,7 @@ Read [architecture](docs/architecture.md), [execution specification](docs/spec.m
 
 ## Bilingual documentation
 
+- New design proposals and ADRs default to English only. A translation is optional unless the maintainer explicitly requests one. Existing bilingual document pairs, including historical proposals and ADRs, remain intact and subject to the synchronization rules below. Keep established bilingual reader-facing and normative documents (README, architecture, vision, specification, roadmap, and plans) synchronized; reflect accepted contract changes in the applicable bilingual specification rather than requiring a translation of every design discussion.
 - English is the canonical version; in case of ambiguity, refer to English. The Simplified Chinese version must be a complete translation, not an abridged review summary.
 - For paired documentation, preserve section structure, technical details, decisions and trade-offs, requirements, examples, code blocks and interface signatures, diagrams and acceptance criteria. Translate prose and diagram labels as appropriate; do not change technical meaning or omit edge cases. Shared diagrams and identical code blocks may be reused.
 - Update both language versions in the same PR whenever their corresponding content changes. Keep cross-language links accurate. Do not silently omit information.
