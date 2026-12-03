@@ -141,7 +141,7 @@ Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 mes
 
 宿主设置有限最大步数及 Run 超时；可选单调用超时，其有效值受剩余 Run 时间限制。Usage 第一版仅记录，不执行 token/费用预算。取消传给适配器，但不能回滚外部副作用。
 
-错误类别：invalid_input、session_busy、not_found、model_error、protocol_error、tool_rejected、tool_error、limit_exceeded、storage_error、internal_error、cancelled。携带安全错误描述和关联 ID。工具错误可恢复，除非无法维持内核不变量。负数、非法或溢出的 Usage 即使在未成功完成时也属于协议错误；该事件不累计任何非法或部分应用的 Usage。第一版无自动重试、降级或恢复。
+错误类别：invalid_input、session_busy、not_found、model_error、protocol_error、tool_rejected、tool_error、limit_exceeded、storage_error、internal_error、cancelled。携带安全错误描述和关联 ID。工具错误可恢复，除非无法维持内核不变量。负数、非法或溢出的 Usage 即使在未成功完成时也属于协议错误；该事件不累计任何非法或部分应用的 Usage。模型适配器用匹配 model.ErrProtocol 的错误报告违反所支持模型响应协议的情况（畸形的线上传输数据、不一致的工具调用身份、未知的 finish reason 或无效的终结帧）。引擎在上下文优先规则之后将其归类为 protocol_error，并使用固定的安全错误描述；在 Next 路径上，真正的提前 EOF 保留其现有的 protocol_error 诊断，且优先于 sentinel。一次调用在得到可用的 completed 事件之前返回非空错误时，计一次、Usage 未知，即使适配器已看到未上报的 usage 帧；此前已记录的有效 Usage 总量与上报调用次数保持不变。不得为此合成 completed 事件。已有 completed 事件的记账保持不变。第一版无自动重试、降级或恢复。
 
 ## 7. 验收
 

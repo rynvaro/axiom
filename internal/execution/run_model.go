@@ -85,6 +85,9 @@ func (r *runState) modelRound() (*modelResponse, *runFailure) {
 		if errors.Is(invCtx.Err(), context.DeadlineExceeded) {
 			return nil, modelFailure(r.ref, "model invocation timed out")
 		}
+		if errors.Is(err, model.ErrProtocol) {
+			return nil, protocolFailure(r.ref, "model protocol violation")
+		}
 		return nil, modelFailure(r.ref, "model invocation failed")
 	}
 	if nilcheck.IsNil(stream) {
@@ -193,6 +196,13 @@ func (r *runState) consumeModel(stream model.Stream, invCtx context.Context, ste
 			}
 			if errors.Is(err, io.EOF) {
 				return nil, protocolFailure(r.ref, "model stream ended before completed")
+			}
+			if errors.Is(err, model.ErrProtocol) {
+				// The sentinel is checked where the generic model
+				// error would otherwise be produced, after the
+				// genuine premature EOF branch: an error matching
+				// both keeps the EOF diagnostic.
+				return nil, protocolFailure(r.ref, "model protocol violation")
 			}
 			return nil, modelFailure(r.ref, "model invocation failed")
 		}
