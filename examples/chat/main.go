@@ -162,6 +162,13 @@ func (h *chatHost) readLines(out chan<- lineResult, done <-chan struct{}) {
 // (Ctrl-D) ends the session. EOF while a Run is active does not
 // interrupt the Run: the turn completes first, and the loop exits
 // when it reads again.
+//
+// A terminal Run failure (failed or cancelled) ends the turn and
+// the loop can continue: no Run owns the Session afterwards. An
+// unresolved host wait is different: the Run may still own the
+// Session, so the loop stops instead of starting another turn.
+// The same applies when the parent context ends while waiting at
+// the prompt: the loop stops and reports the context error.
 func (h *chatHost) run(ctx context.Context) error {
 	lines := make(chan lineResult, 1)
 	done := make(chan struct{})
@@ -170,17 +177,25 @@ func (h *chatHost) run(ctx context.Context) error {
 	for {
 		fmt.Fprint(h.out, "You: ")
 		select {
+		case <-ctx.Done():
+			// The parent context ended while waiting at the
+			// prompt; there is no Run to interrupt, but the
+			// host stops rather than starting another turn.
+			return ctx.Err()
 		case <-h.signals:
 			// SIGINT at the prompt exits; there is no Run to interrupt.
 			fmt.Fprintln(h.out, "Bye.")
 			return nil
 		case res := <-lines:
+			// Check the scanner error before EOF: a failed
+			// read (or an oversized line) is an error, not a
+			// clean end of input.
+			if res.err != nil {
+				return fmt.Errorf("read input: %w", res.err)
+			}
 			if res.eof {
 				fmt.Fprintln(h.out, "Bye.")
 				return nil
-			}
-			if res.err != nil {
-				return fmt.Errorf("read input: %w", res.err)
 			}
 			line := strings.TrimSpace(res.line)
 			if line == "" {
@@ -190,25 +205,40 @@ func (h *chatHost) run(ctx context.Context) error {
 				fmt.Fprintln(h.out, "Bye.")
 				return nil
 			}
-			h.printTurn(h.runTurn(ctx, line))
+			out := h.runTurn(ctx, line)
+			h.printTurn(out)
+			if out.unresolved {
+				// The wait was interrupted before the Run's
+				// terminal result was observed; the Run may
+				// still own the Session, so no further turn
+				// is safe.
+				return out.err
+			}
 		}
 	}
 }
 
 // turnOutcome is the outcome of one turn. err is a host error (a
 // failed Start or an interrupted Wait), not a Run failure; a failed
-// or cancelled Run is reported in result instead.
+// or cancelled Run is reported in result instead. unresolved marks
+// an interrupted Wait: the Run's terminal result was never
+// observed, so the caller must not start another turn. tools counts
+// only successful calculator executions (see toolCallCount).
 type turnOutcome struct {
-	result domain.RunResult
-	tools  int
-	err    error
+	result     domain.RunResult
+	tools      int
+	err        error
+	unresolved bool
 }
 
 // runTurn starts one Run for the user's input and waits for its
 // terminal result. The returned outcome carries the terminal Run
 // status; a nil Wait error does not imply success, so callers must
 // check result.Status (and result.Final) before treating a turn as
-// answered.
+// answered. When the wait itself is interrupted, the outcome is
+// marked unresolved and the Run is asked to stop: the host is
+// abandoning observation, and leaving the Run to continue would
+// keep the Session owned by a Run the host no longer tracks.
 func (h *chatHost) runTurn(ctx context.Context, input string) turnOutcome {
 	handle, err := h.kernel.Start(ctx, domain.RunRequest{
 		SessionID: h.sessionID,
@@ -220,7 +250,12 @@ func (h *chatHost) runTurn(ctx context.Context, input string) turnOutcome {
 	}
 	result, err := h.waitForResult(ctx, handle)
 	if err != nil {
-		return turnOutcome{err: fmt.Errorf("wait for run: %w", err)}
+		// Request cancellation: the wait ended before the
+		// terminal result was observed, so the Run may still
+		// be alive. Cancel is idempotent and a no-op once the
+		// Run is terminal.
+		handle.Cancel()
+		return turnOutcome{err: fmt.Errorf("wait for run: %w", err), unresolved: true}
 	}
 	return turnOutcome{result: result, tools: h.toolCallCount(ctx, handle)}
 }
@@ -254,11 +289,14 @@ func (h *chatHost) waitForResult(ctx context.Context, handle axiom.RunHandle) (d
 	}
 }
 
-// toolCallCount counts the tool steps the Run executed, from the
-// committed snapshot. It is best-effort display information: a
-// snapshot error means the note is omitted, never a fabricated
-// count. Tool arguments are never rendered as assistant text; only
-// the count is shown.
+// toolCallCount counts the successful calculator executions of the
+// Run, from the committed snapshot. It is best-effort display
+// information: a snapshot error means the note is omitted, never a
+// fabricated count. Only succeeded tool steps count: a rejected
+// call (unknown or disallowed name, invalid arguments) is committed
+// as a failed tool step without ever invoking the executor, so it
+// must not be reported as calculator use. Tool arguments are never
+// rendered as assistant text; only the count is shown.
 func (h *chatHost) toolCallCount(ctx context.Context, handle axiom.RunHandle) int {
 	snap, err := h.kernel.GetRun(ctx, handle.Ref())
 	if err != nil {
@@ -266,7 +304,7 @@ func (h *chatHost) toolCallCount(ctx context.Context, handle axiom.RunHandle) in
 	}
 	n := 0
 	for _, step := range snap.Steps {
-		if step.Kind == domain.StepKindTool {
+		if step.Kind == domain.StepKindTool && step.Status == domain.StepStatusSucceeded {
 			n++
 		}
 	}

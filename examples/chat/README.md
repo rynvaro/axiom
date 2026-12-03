@@ -23,13 +23,13 @@ model selection to a request.
 | `OPENAI_API_KEY` | Bearer token sent as the `Authorization` header. Empty sends no header, which suits local endpoints without authentication. Never hardcode a key; the example never logs it. |
 | `OPENAI_MODEL` | Required. The model reference, frozen into each Run as `ModelRef`. An empty or whitespace-only value is rejected before any provider request is made. |
 
-Any OpenAI-compatible endpoint works; the example does not
-restrict compatible endpoints to OpenAI. The host leaves the
-adapter's default of requesting streamed usage; the
-`DisableUsage` opt-out is documented in the
-[adapter profile](../../adapters/openai/README.md), which also
-defines the supported protocol, resource limits, and error
-behavior the example relies on.
+Only endpoints conforming to the supported profile can be
+configured; the example does not claim every OpenAI-compatible
+endpoint works. The host leaves the adapter's default of
+requesting streamed usage; the `DisableUsage` opt-out is
+documented in the [adapter profile](../../adapters/openai/README.md),
+which also defines the supported protocol, resource limits, and
+error behavior the example relies on.
 
 ## Run
 
@@ -59,9 +59,10 @@ You: Assistant: You're welcome.
 You: Bye.
 ```
 
-The `[used the calculator]` note counts tool executions from the
-committed Run snapshot; tool arguments are never rendered as
-assistant text.
+The `[used the calculator]` note counts successful calculator
+executions from the committed Run snapshot; a rejected tool call
+that never ran the executor is not counted. Tool arguments are
+never rendered as assistant text.
 
 ## Interruption and failure behavior
 
@@ -76,7 +77,19 @@ assistant text.
 - A failed turn prints `Run failed: <code>: <message>` and never
   a fabricated answer. A nil `Wait` error does not imply success:
   the host checks the terminal Run status and final message
-  before printing an answer.
+  before printing an answer. A terminal Run failure (failed or
+  cancelled) ends the turn and the loop returns to the prompt:
+  no Run owns the Session afterwards.
+- If waiting for a Run's terminal result is interrupted — the
+  wait ends before the terminal result is observed — the host
+  requests cancellation of the Run and stops the loop instead of
+  starting another turn: the prior Run may still own the
+  Session, so a further turn is not safe. The same applies when
+  the host's parent context ends while waiting at the prompt:
+  the loop stops and reports the context error.
+- A failed input read (or a line over the 1 MiB bound) is an
+  error, not a clean end of input: the loop stops and reports
+  it instead of printing `Bye.` and exiting successfully.
 - Failed turns publish nothing under the default `Isolate`
   failure-history policy, so the next turn starts clean. The
   adapter rejects published `FailureNotices` before any provider
@@ -97,11 +110,12 @@ assistant text.
 - Token usage is requested from the provider by default but not
   printed by this example.
 - Live verification against a real provider is optional and is
-  not part of the default test suite. The DeepSeek smoke check
-  reported in PR #38 covered the adapter's text streaming and a
-  calculator tool round trip; OpenAI itself was not live-verified,
-  and that earlier smoke test is not verification of this
-  example. No live run of this example has been reported yet.
+  not part of the default test suite. A live run against
+  DeepSeek was reported in PR #42 (three turns: a calculator
+  turn, a follow-up using the committed history, and a plain
+  turn); OpenAI itself was not live-verified. The DeepSeek smoke
+  check reported in PR #38 covered the adapter's text streaming
+  and a calculator tool round trip, not this example.
 
 ## Source
 

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +95,48 @@ func (r wireRequest) hasToolResult(text string) bool {
 	return false
 }
 
+// hasToolResultSinceLastUser reports whether a tool result with the
+// given content arrives after the last user message, that is, in
+// the current turn. A result left in the history by an earlier turn
+// does not count.
+func (r wireRequest) hasToolResultSinceLastUser(text string) bool {
+	lastUser := -1
+	for i, m := range r.Messages {
+		if m.Role == "user" {
+			lastUser = i
+		}
+	}
+	for i := lastUser + 1; i < len(r.Messages); i++ {
+		if r.Messages[i].Role == "tool" && r.Messages[i].Content == text {
+			return true
+		}
+	}
+	return false
+}
+
+func (r wireRequest) hasToolMessage() bool {
+	for _, m := range r.Messages {
+		if m.Role == "tool" {
+			return true
+		}
+	}
+	return false
+}
+
+// lastToolCallID returns the ID of the most recently announced
+// tool call in the request, or "" when the request announces none.
+// The newest announcement is the one that matters: earlier
+// announcements in the same request are history from prior turns.
+func (r wireRequest) lastToolCallID() string {
+	id := ""
+	for _, m := range r.Messages {
+		if len(m.ToolCalls) > 0 {
+			id = m.ToolCalls[0].ID
+		}
+	}
+	return id
+}
+
 func (r wireRequest) toolResultCallID() string {
 	for _, m := range r.Messages {
 		if m.Role == "tool" && m.ToolCallID != "" {
@@ -162,7 +207,7 @@ func (f *fixtureServer) handle(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	_, _ = w.Write([]byte(answerRequest(raw)))
+	_, _ = w.Write([]byte(answerRequest(raw, n)))
 }
 
 func (f *fixtureServer) count() int {
@@ -186,18 +231,29 @@ func (f *fixtureServer) body(n int) []byte {
 // Completions request body. The dispatch keys on the last user
 // message, so a tool result left in the history by an earlier turn
 // does not steer a later turn: only the turn that asked for the
-// calculation reads its own tool result.
-func answerRequest(raw []byte) string {
+// calculation reads its own tool result. n is the zero-based
+// request index; announced tool call IDs are derived from it, so
+// repeated invocations never reuse an ID.
+func answerRequest(raw []byte, n int) string {
 	var req wireRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return "data: {not json\n\n" + doneFrame
 	}
 	switch req.lastUserText() {
 	case "What is 12 + 30?":
-		if req.hasToolResult("42") {
+		if req.hasToolResultSinceLastUser("42") {
 			return textAnswer("12 + 30 = 42.")
 		}
-		return toolCallAnswer("call_1", "calculator", `{"a":12,"b":30}`)
+		return toolCallAnswer(fmt.Sprintf("call_calc_%d", n), "calculator", `{"a":12,"b":30}`)
+	case "try the bad tool":
+		// The model announces a tool the agent does not allow;
+		// the engine rejects it without invoking the executor
+		// and returns the rejection as a tool result. The next
+		// request carries that tool message and recovers.
+		if req.hasToolMessage() {
+			return textAnswer("Recovered.")
+		}
+		return toolCallAnswer(fmt.Sprintf("call_bad_%d", n), "unknown_tool", `{"a":1,"b":2}`)
 	case "What is my favorite color?":
 		if req.hasUserText("My favorite color is blue.") {
 			return textAnswer("Your favorite color is blue.")
@@ -407,13 +463,18 @@ func TestChatToolRoundTrip(t *testing.T) {
 		t.Fatalf("provider requests = %d, want 2 (tool call, then answer)", got)
 	}
 	// The second request carries the tool result correlated with
-	// the call the fixture announced.
+	// the call the fixture announced for the first request
+	// ("call_calc_0"); the engine echoes the announced ID in the
+	// assistant message of the same request.
 	var secondReq wireRequest
 	if err := json.Unmarshal(fixture.body(1), &secondReq); err != nil {
 		t.Fatalf("second request body is not valid JSON: %v", err)
 	}
-	if got := secondReq.toolResultCallID(); got != "call_1" {
-		t.Errorf("second request tool result call ID = %q, want call_1", got)
+	if got := secondReq.toolResultCallID(); got != "call_calc_0" {
+		t.Errorf("second request tool result call ID = %q, want call_calc_0", got)
+	}
+	if got := secondReq.lastToolCallID(); got != secondReq.toolResultCallID() {
+		t.Errorf("second request announced call ID = %q, want it to match the tool result %q", got, secondReq.toolResultCallID())
 	}
 	if !secondReq.hasToolResult("42") {
 		t.Errorf("second request has no tool result 42: %+v", secondReq.Messages)
@@ -529,7 +590,11 @@ func TestChatCancelActiveRunThenNextTurn(t *testing.T) {
 	var out bytes.Buffer
 	host, sigCh := newTestHost(t, kernel, "s1", &out)
 
-	ctx := context.Background()
+	// A cancellable parent is registered immediately: a failed
+	// gate or assertion below must not leave cleanup waiting for
+	// the full Run timeout on the blocked provider request.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	outcomeCh := make(chan turnOutcome, 1)
 	go func() {
 		outcomeCh <- host.runTurn(ctx, "Hello")
@@ -567,6 +632,249 @@ func TestChatCancelActiveRunThenNextTurn(t *testing.T) {
 	if next.err != nil || next.result.Status != domain.RunStatusCompleted || next.result.Final == nil || next.result.Final.Text != "Hi there." {
 		t.Fatalf("next turn = %+v, %v; want completed with %q", next.result, next.err, "Hi there.")
 	}
+}
+
+func TestChatRejectedToolCallNotCounted(t *testing.T) {
+	fixture := newFixtureServer(t, false)
+	exec := &countingCalculator{}
+	kernel := newTestKernel(t, fixture, exec)
+	var out bytes.Buffer
+	host, _ := newTestHost(t, kernel, "s1", &out)
+
+	turn := host.runTurn(context.Background(), "try the bad tool")
+	if turn.err != nil || turn.result.Status != domain.RunStatusCompleted {
+		t.Fatalf("turn = %+v, %v; want completed", turn.result, turn.err)
+	}
+	if turn.result.Final == nil || turn.result.Final.Text != "Recovered." {
+		t.Fatalf("final = %+v, want %q", turn.result.Final, "Recovered.")
+	}
+	if turn.tools != 0 {
+		t.Errorf("turn tools = %d, want 0 (the rejected call never ran the executor)", turn.tools)
+	}
+	if calls := exec.snapshot(); len(calls) != 0 {
+		t.Errorf("executor calls = %d, want 0", len(calls))
+	}
+	if got := fixture.count(); got != 2 {
+		t.Fatalf("provider requests = %d, want 2 (rejected call, then recovery)", got)
+	}
+	// The rejected attempt is committed as a failed tool step, so
+	// the snapshot proves the attempt happened and was not
+	// counted as successful use.
+	snap, err := kernel.GetRun(context.Background(), turn.result.Ref)
+	if err != nil {
+		t.Fatalf("GetRun should not fail: %v", err)
+	}
+	failedTools := 0
+	for _, step := range snap.Steps {
+		if step.Kind == domain.StepKindTool {
+			if step.Status != domain.StepStatusFailed {
+				t.Errorf("tool step status = %v, want failed", step.Status)
+			}
+			failedTools++
+		}
+	}
+	if failedTools != 1 {
+		t.Errorf("tool steps = %d, want 1 rejected attempt", failedTools)
+	}
+	host.printTurn(turn)
+	if got := out.String(); strings.Contains(got, "[used the calculator]") {
+		t.Errorf("printed turn = %q, want no tool-use note", got)
+	}
+	if got := out.String(); !strings.Contains(got, "Assistant: Recovered.") {
+		t.Errorf("printed turn = %q, want the recovery answer", got)
+	}
+}
+
+func TestChatSecondCalculationSameSession(t *testing.T) {
+	fixture := newFixtureServer(t, false)
+	exec := &countingCalculator{}
+	kernel := newTestKernel(t, fixture, exec)
+	var out bytes.Buffer
+	host, _ := newTestHost(t, kernel, "s1", &out)
+
+	ctx := context.Background()
+	first := host.runTurn(ctx, "What is 12 + 30?")
+	if first.err != nil || first.result.Status != domain.RunStatusCompleted || first.result.Final == nil || first.result.Final.Text != "12 + 30 = 42." {
+		t.Fatalf("first turn = %+v, %v; want completed with %q", first.result, first.err, "12 + 30 = 42.")
+	}
+	if first.tools != 1 {
+		t.Errorf("first turn tools = %d, want 1", first.tools)
+	}
+	// Asking the exact same question again must request a new
+	// calculator execution: the earlier turn's tool result is
+	// history now, not this turn's result.
+	second := host.runTurn(ctx, "What is 12 + 30?")
+	if second.err != nil || second.result.Status != domain.RunStatusCompleted || second.result.Final == nil || second.result.Final.Text != "12 + 30 = 42." {
+		t.Fatalf("second turn = %+v, %v; want completed with %q", second.result, second.err, "12 + 30 = 42.")
+	}
+	if second.tools != 1 {
+		t.Errorf("second turn tools = %d, want 1 (a new execution, not the old result)", second.tools)
+	}
+	if calls := exec.snapshot(); len(calls) != 2 {
+		t.Fatalf("executor calls = %d, want 2 (one per turn)", len(calls))
+	}
+	if got := fixture.count(); got != 4 {
+		t.Fatalf("provider requests = %d, want 4 (tool call and answer per turn)", got)
+	}
+	// The two invocations announce distinct call IDs: the second
+	// turn's answer request echoes "call_calc_2", the first
+	// turn's "call_calc_0".
+	var firstAnswerReq, secondAnswerReq wireRequest
+	if err := json.Unmarshal(fixture.body(1), &firstAnswerReq); err != nil {
+		t.Fatalf("second request body is not valid JSON: %v", err)
+	}
+	if err := json.Unmarshal(fixture.body(3), &secondAnswerReq); err != nil {
+		t.Fatalf("fourth request body is not valid JSON: %v", err)
+	}
+	if firstAnswerReq.lastToolCallID() == "" || firstAnswerReq.lastToolCallID() == secondAnswerReq.lastToolCallID() {
+		t.Errorf("announced call IDs = %q and %q, want two distinct non-empty IDs", firstAnswerReq.lastToolCallID(), secondAnswerReq.lastToolCallID())
+	}
+}
+
+// errReader fails every read with a fixed error.
+type errReader struct{ err error }
+
+func (r errReader) Read(p []byte) (int, error) { return 0, r.err }
+
+func TestChatLoopInputError(t *testing.T) {
+	readErr := errors.New("input read failed")
+
+	t.Run("FailingReader", func(t *testing.T) {
+		fixture := newFixtureServer(t, false)
+		exec := &countingCalculator{}
+		kernel := newTestKernel(t, fixture, exec)
+		var out bytes.Buffer
+		host := &chatHost{
+			kernel:    kernel,
+			agent:     testAgent(),
+			sessionID: "s1",
+			in:        errReader{err: readErr},
+			out:       &out,
+			signals:   make(chan os.Signal, 2),
+		}
+		err := host.run(context.Background())
+		if !errors.Is(err, readErr) {
+			t.Fatalf("run() = %v, want the input read error", err)
+		}
+		if got := out.String(); strings.Contains(got, "Bye.") {
+			t.Errorf("loop output = %q, want no clean-exit Bye.", got)
+		}
+		if c := fixture.count(); c != 0 {
+			t.Errorf("provider requests = %d, want 0 (no Run for the rejected input)", c)
+		}
+	})
+
+	t.Run("OversizedLine", func(t *testing.T) {
+		fixture := newFixtureServer(t, false)
+		exec := &countingCalculator{}
+		kernel := newTestKernel(t, fixture, exec)
+		var out bytes.Buffer
+		host := &chatHost{
+			kernel:    kernel,
+			agent:     testAgent(),
+			sessionID: "s1",
+			in:        strings.NewReader(strings.Repeat("x", 1024*1024+1) + "\n"),
+			out:       &out,
+			signals:   make(chan os.Signal, 2),
+		}
+		err := host.run(context.Background())
+		if !errors.Is(err, bufio.ErrTooLong) {
+			t.Fatalf("run() = %v, want bufio.ErrTooLong for a line over the 1 MiB bound", err)
+		}
+		if got := out.String(); strings.Contains(got, "Bye.") {
+			t.Errorf("loop output = %q, want no clean-exit Bye.", got)
+		}
+		if c := fixture.count(); c != 0 {
+			t.Errorf("provider requests = %d, want 0 (no Run for the rejected input)", c)
+		}
+	})
+}
+
+func TestChatInterruptedWaitStopsLoop(t *testing.T) {
+	t.Run("WaitInterrupted", func(t *testing.T) {
+		fixture := newFixtureServer(t, true)
+		exec := &countingCalculator{}
+		kernel := newTestKernel(t, fixture, exec)
+		var out bytes.Buffer
+
+		// A cancellable parent is registered immediately: a
+		// failed gate or assertion below must not leave
+		// cleanup waiting for the full Run timeout on the
+		// blocked provider request.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		host := &chatHost{
+			kernel:    kernel,
+			agent:     testAgent(),
+			sessionID: "s1",
+			in:        strings.NewReader("Hello\n"),
+			out:       &out,
+			signals:   make(chan os.Signal, 2),
+		}
+		done := make(chan error, 1)
+		go func() { done <- host.run(ctx) }()
+		// The provider request must be in flight before the
+		// parent context is cancelled; otherwise the test
+		// would prove nothing about the active Run.
+		waitFor(t, fixture.received, "the provider request to arrive")
+		cancel()
+		// Cancellation releases the provider request, and the
+		// loop stops instead of prompting for another turn.
+		waitFor(t, fixture.released, "the provider request to be released")
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(testTimeout):
+			t.Fatal("timed out waiting for the loop to stop on an interrupted wait")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("run() = %v, want context.Canceled", err)
+		}
+		if got := out.String(); !strings.Contains(got, "error:") {
+			t.Errorf("loop output = %q, want the wait error reported", got)
+		}
+		if got := strings.Count(out.String(), "You: "); got != 1 {
+			t.Errorf("loop output has %d prompts, want 1 (no second turn after the interrupted wait)", got)
+		}
+		if c := fixture.count(); c != 1 {
+			t.Errorf("provider requests = %d, want 1 (no turn after the interrupted wait)", c)
+		}
+	})
+
+	t.Run("PromptCancelled", func(t *testing.T) {
+		fixture := newFixtureServer(t, false)
+		exec := &countingCalculator{}
+		kernel := newTestKernel(t, fixture, exec)
+		var out bytes.Buffer
+		// The pipe never delivers input, so the prompt select
+		// has only the cancelled parent context ready.
+		reader, writer := io.Pipe()
+		defer func() { _ = writer.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		host := &chatHost{
+			kernel:    kernel,
+			agent:     testAgent(),
+			sessionID: "s1",
+			in:        reader,
+			out:       &out,
+			signals:   make(chan os.Signal, 2),
+		}
+		cancel()
+		done := make(chan error, 1)
+		go func() { done <- host.run(ctx) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("run() = %v, want context.Canceled", err)
+			}
+		case <-time.After(testTimeout):
+			t.Fatal("timed out waiting for the loop to stop on a cancelled parent context")
+		}
+		if c := fixture.count(); c != 0 {
+			t.Errorf("provider requests = %d, want 0 (no turn started)", c)
+		}
+	})
 }
 
 func TestChatLoop(t *testing.T) {
