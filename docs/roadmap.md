@@ -2,6 +2,8 @@
 
 [简体中文](zh-CN/roadmap.md) · [Home](../README.md)
 
+For long-term direction see [Vision](vision.md); for the current Kernel-focused discussion, see the [Kernel plan](plans/kernel.md). Future candidates there do not change the v0.0.1 scope.
+
 All items below are planned, not shipped. Priorities are dependency order, not delivery dates.
 
 ## Phase 0 — design baseline
