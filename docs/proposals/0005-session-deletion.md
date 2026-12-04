@@ -2,7 +2,7 @@
 
 [Issue #48](https://github.com/rynvaro/axiom/issues/48) · [Reviewed design](https://github.com/rynvaro/axiom/issues/48#issuecomment-7415953490) · [Maintainer direction](https://github.com/rynvaro/axiom/issues/48#issuecomment-7416047673)
 
-**Status: Proposed.** The design direction is agreed in #48. This document specifies the public contract for maintainer acceptance; source implementation is tracked separately after acceptance.
+**Status: Implemented.** Accepted by the maintainer in [Issue #48](https://github.com/rynvaro/axiom/issues/48#issuecomment-7416461073). The design direction was agreed in #48; this document specifies the public contract. Source implementation is recorded in #52; see the implementation evidence in §6.
 
 ## 1. Context and decision criteria
 
@@ -149,6 +149,14 @@ Deterministic verification, using package-local tests for private entry/lock inv
 - Context cancellation while waiting and at deletion/publication boundaries causes no mutation; no global index mutex held across a session wait. Cover simultaneous fresh admissions and deletion/creation races, same-entry concurrent deletion, fresh-ID lifecycle and deliberate ID reuse after quiescence.
 - Do not assert that a delayed request with identical reused identifiers first presented after recreation can be distinguished by the Store. Test and document the supported identity boundary instead.
 - Preserve admission/commit/abort semantics, existing custom Store compatibility and unrelated examples. Run required ADR 0001 local gofmt/vet/test/race/build and offline Calculator verification; record actual results and full failure output. No sleeps as correctness assertions, no network credentials or CI workflow.
+
+### Implementation evidence
+
+- `store.SessionDeleter` is declared in `store/store.go`; `DeleteSession` and the shared `lockCurrentEntry` helper are in `store/memory/memory.go`; `domain/errors.go` documents the busy case for deletion, and the memory package retention comment no longer claims there is no deletion. The English and Simplified Chinese specifications (§2 and §7) document the capability, the identity limitation and the host quiescence/fencing obligation.
+- Deterministic package-local tests in `store/memory/memory_delete_test.go` cover idle removal, idempotent missing/repeated deletion, empty ID, busy deletion including a stuck reservation after failed cleanup, terminal commit and successful AbortRun enabling deletion, cancellation while waiting and at the removal boundary, stale selected-entry operations for all five existing-entry methods with and without a replacement, simultaneous deletes, no index lock held across a session wait, valid read capture before deletion, fresh admission/publication races, fresh-ID lifecycle and deliberate same-ID reuse after quiescence. Public Kernel tests in `tests/integration/kernel/store_deletion_test.go` cover deletion after completion, busy deletion during a Run, Wait resolving from the live handle after persisted state is removed between terminal commit and resolution, and busy deletion after failed cleanup. No test asserts that a delayed request with identical reused identifiers first presented after recreation can be distinguished.
+- ADR 0001 verification reports clean gofmt, vet, test, race and build results on Go 1.26.11 and Go 1.27.4, with 325 top-level tests and 618 including subtests, 0 failures, plus normal and `GOPROXY=off` Calculator verification, both printing `final: 12 + 30 = 42.` These are contributor-reported local results, not an independent test rerun by the reviewer.
+- One test-only hook, `deleteSessionPreRemoveHook`, mirrors the existing `beginRunPrePublishHook` for the removal-boundary cancellation test; it is nil in production, runs while the index lock is held, and must not call back into the Store.
+- The implementation adds no third-party dependency, new event type or signature change; `memory.New()` is unchanged and custom Stores are unaffected, since the capability is discovered by type assertion. The required Store and Kernel APIs are unchanged.
 
 ## 7. Decision and exclusions
 

@@ -11,7 +11,8 @@ const (
 	// value, such as a bad configuration or an unknown policy value.
 	ErrorInvalidInput ErrorCode = "invalid_input"
 	// ErrorSessionBusy is a competing Start on a Session that already has
-	// an active Run.
+	// an active Run, or deletion of a Session that still has an active
+	// reservation.
 	ErrorSessionBusy ErrorCode = "session_busy"
 	// ErrorNotFound is a requested Run or Session that does not exist.
 	ErrorNotFound ErrorCode = "not_found"
