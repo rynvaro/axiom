@@ -5,13 +5,15 @@ import (
 	"fmt"
 )
 
-// ErrFailureNotices reports that a request carries failure notices.
-// Chat Completions has no compliant representation for kernel-origin
-// failure notices, so the adapter rejects such a request before any
-// provider request is made. This is not a silent dropping policy:
-// sessions with published failure notices cannot continue through
-// this adapter until a compliant representation is agreed.
-var ErrFailureNotices = errors.New("openai: request carries failure notices, which Chat Completions cannot represent")
+// ErrFailureNotices reports that a request carries failure notices
+// that cannot be represented. Representable notices are rendered as
+// a labeled, JSON-escaped annotation on the current user message
+// (see buildParams); a request is rejected with this sentinel when
+// it carries notices but names no current user message, when a
+// notice fails validation, or when the encoded annotation would
+// exceed the 64 KiB bound. The rejection happens before any
+// provider request is made, and it is not a silent dropping policy.
+var ErrFailureNotices = errors.New("openai: request carries failure notices that cannot be represented")
 
 // ErrEmptyModelRef reports that a request names no model. ModelRef is
 // the only model selection source; an empty or whitespace-only value

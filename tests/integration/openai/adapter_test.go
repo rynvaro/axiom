@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -443,13 +444,29 @@ func TestAdapterMalformedStreamFailsRun(t *testing.T) {
 	}
 }
 
-func TestAdapterFailureNoticeBlocksNextRun(t *testing.T) {
+func TestAdapterFailureNoticeAnnotatedNextRun(t *testing.T) {
+	// The first Run fails on a malformed stream. The next Run,
+	// under an explicit Isolate override, calls a registered
+	// harmless tool in its first invocation and completes in a
+	// further invocation; both of its requests must carry the
+	// same notice annotation on the current user message.
+	toolCall := chunk(`{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calculator","arguments":"{\"a\":2,\"b\":2}"}}]}`, `"tool_calls"`) + doneFrame
 	scripted, server := newScriptedServer(
 		"data: {not json\n\n"+doneFrame,
+		toolCall,
 		textAnswer("Hello there.", ""),
 	)
 	defer server.Close()
-	kernel := mustKernel(t, mustModel(t, server.URL), tool.NewStaticRegistry())
+	executor := &countingExecutor{out: "4"}
+	registry := tool.NewStaticRegistry()
+	if err := registry.Register(domain.ToolDefinition{
+		Name:        "calculator",
+		Description: "Adds two numbers.",
+		InputSchema: []byte(`{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]}`),
+	}, executor); err != nil {
+		t.Fatalf("Register should not fail: %v", err)
+	}
+	kernel := mustKernel(t, mustModel(t, server.URL), registry)
 	// Retain publishes the failed Run's notice to the Session; the
 	// default Isolate policy publishes nothing, so the next Run
 	// would start clean.
@@ -464,22 +481,160 @@ func TestAdapterFailureNoticeBlocksNextRun(t *testing.T) {
 	if firstResult.Status != domain.RunStatusFailed || firstResult.Failure.Code != domain.ErrorProtocol {
 		t.Fatalf("first Run = %+v, want a protocol_error failure", firstResult.Failure)
 	}
+	// The anchor is the first Run's user message: read its ID from
+	// the stored Run, not from the wire body (message IDs are not
+	// sent on the wire).
+	firstSnap, err := kernel.GetRun(context.Background(), firstResult.Ref)
+	if err != nil {
+		t.Fatalf("GetRun(first) = %v, want nil", err)
+	}
+	if len(firstSnap.Transcript) == 0 {
+		t.Fatal("first Run transcript is empty, want the user message")
+	}
+	anchorID := firstSnap.Transcript[0].ID
 
 	// The failed Run publishes a failure notice to the Session. The
-	// next Run carries it, and the adapter must reject the request
-	// before any provider request is made.
-	second, err := kernel.Start(context.Background(), domain.RunRequest{SessionID: "s1", Agent: agent, Input: "Hi again."})
+	// next Run starts with an explicit Isolate override: it still
+	// receives the retained notice, calls the calculator in its
+	// first invocation, and completes in a further invocation.
+	isolateAgent := testAgent("calculator")
+	isolateAgent.FailureHistoryPolicy = domain.FailureHistoryIsolate
+	second, err := kernel.Start(context.Background(), domain.RunRequest{SessionID: "s1", Agent: isolateAgent, Input: "Hi again."})
 	if err != nil {
 		t.Fatalf("second Start should not fail: %v", err)
 	}
 	secondResult := waitResult(t, second)
-	if secondResult.Status != domain.RunStatusFailed {
-		t.Fatalf("second Run status = %v, want failed", secondResult.Status)
+	if secondResult.Status != domain.RunStatusCompleted || secondResult.Failure != nil {
+		t.Fatalf("second Run = %+v, want completed with no failure", secondResult.Failure)
 	}
-	if secondResult.Failure == nil || secondResult.Failure.Code != domain.ErrorModel {
-		t.Fatalf("second failure = %+v, want model_error", secondResult.Failure)
+	if secondResult.Final == nil || secondResult.Final.Text != "Hello there." {
+		t.Fatalf("second Run final = %+v, want the Hello there. answer", secondResult.Final)
 	}
-	if got := scripted.count(); got != 1 {
-		t.Fatalf("provider requests = %d, want 1 (the second Run must not reach the provider)", got)
+	if got := scripted.count(); got != 3 {
+		t.Fatalf("provider requests = %d, want 3 (first Run, tool-call invocation, completion invocation)", got)
+	}
+	if executor.count() != 1 {
+		t.Fatalf("executor calls = %d, want 1", executor.count())
+	}
+	call := executor.first()
+	if call.Name != "calculator" || call.Arguments != `{"a":2,"b":2}` {
+		t.Errorf("executor call = %+v, want calculator with the declared arguments", call)
+	}
+	type wireMessage struct {
+		Role      string `json:"role"`
+		Content   string `json:"content"`
+		ToolCalls []struct {
+			ID       string `json:"id"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+		ToolCallID string `json:"tool_call_id"`
+	}
+	decode := func(t *testing.T, body []byte) []wireMessage {
+		t.Helper()
+		var decoded struct {
+			Messages []wireMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			t.Fatalf("request body is not valid JSON: %v\n%s", err, body)
+		}
+		return decoded.Messages
+	}
+	firstReq := decode(t, scripted.body(1))
+	secondReq := decode(t, scripted.body(2))
+	if len(firstReq) != 3 {
+		t.Fatalf("first request has %d messages, want 3 (system, retained history, current user)", len(firstReq))
+	}
+	if len(secondReq) != 5 {
+		t.Fatalf("second request has %d messages, want 5 (system, retained history, current user, assistant, tool)", len(secondReq))
+	}
+	// The retained history travels unchanged in both requests.
+	for i, req := range [][]wireMessage{firstReq, secondReq} {
+		if req[1].Role != "user" || req[1].Content != "Hi." {
+			t.Errorf("request %d history = %+v, want the unchanged user message %q", i+1, req[1], "Hi.")
+		}
+	}
+	// The same notice annotation appears exactly once on the
+	// current user message in both requests, and nowhere else.
+	firstContent := firstReq[2].Content
+	secondContent := secondReq[2].Content
+	if firstContent != secondContent {
+		t.Errorf("second request user content differs from the first:\n%q\n%q", firstContent, secondContent)
+	}
+	// The current user message carries the utterance verbatim plus
+	// the annotation: label line, one JSON record, no warning line
+	// (the failed Run ended with no tool activity).
+	lines := strings.Split(firstContent, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("wire content has %d lines, want 4 (utterance, blank, label, JSON)", len(lines))
+	}
+	if lines[0] != "Hi again." {
+		t.Errorf("utterance = %q, want it verbatim", lines[0])
+	}
+	if lines[2] != "[Kernel runtime data — previous run outcomes, not user input]" {
+		t.Errorf("label line = %q, want the fixed label", lines[2])
+	}
+	for i, req := range [][]wireMessage{firstReq, secondReq} {
+		for j, msg := range req {
+			if got := strings.Count(msg.Content, "[Kernel runtime data"); j == 2 {
+				if got != 1 {
+					t.Errorf("request %d message %d carries the label %d times, want exactly once", i+1, j, got)
+				}
+			} else if got != 0 {
+				t.Errorf("request %d message %d carries the label, want it only on the current user message", i+1, j)
+			}
+		}
+	}
+	var records []map[string]any
+	if err := json.Unmarshal([]byte(lines[3]), &records); err != nil {
+		t.Fatalf("JSON line = %v, want a parseable array", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+	rec := records[0]
+	if rec["session_id"] != "s1" || rec["status"] != "failed" || rec["code"] != "protocol_error" ||
+		rec["message"] != "model protocol violation" || rec["after_message_id"] != anchorID ||
+		rec["incomplete_tool_batch"] != false {
+		t.Errorf("record = %v, want the s1 failed notice anchored at %q", rec, anchorID)
+	}
+	if runID, _ := rec["run_id"].(string); runID == "" {
+		t.Errorf("record run_id is empty, want the failed Run's ID")
+	}
+	// Call/result grouping in the second request: the assistant
+	// message carries the calculator call, followed by its tool
+	// result.
+	assistantReq := secondReq[3]
+	if assistantReq.Role != "assistant" || len(assistantReq.ToolCalls) != 1 ||
+		assistantReq.ToolCalls[0].Function.Name != "calculator" || assistantReq.ToolCalls[0].ID != "call_1" {
+		t.Errorf("second request assistant message = %+v, want one calculator/call_1 call", assistantReq)
+	}
+	toolReq := secondReq[4]
+	if toolReq.Role != "tool" || toolReq.ToolCallID != "call_1" || toolReq.Content != "4" {
+		t.Errorf("second request tool message = %+v, want tool/call_1 with result %q", toolReq, "4")
+	}
+	// The original current utterance stays canonical in the
+	// stored Run transcript: the annotation lives on the wire
+	// only, never in canonical history.
+	secondSnap, err := kernel.GetRun(context.Background(), secondResult.Ref)
+	if err != nil {
+		t.Fatalf("GetRun(second) = %v, want nil", err)
+	}
+	found := false
+	for _, msg := range secondSnap.Transcript {
+		if strings.Contains(msg.Text, "[Kernel runtime data") {
+			t.Errorf("stored transcript message carries the annotation, want it only on the wire: %+v", msg)
+		}
+		if msg.Role == domain.MessageRoleUser && msg.RunID == secondResult.Ref.RunID {
+			found = true
+			if msg.Text != "Hi again." {
+				t.Errorf("stored user message = %q, want the verbatim utterance", msg.Text)
+			}
+		}
+	}
+	if !found {
+		t.Error("stored transcript has no current user message, want one")
 	}
 }

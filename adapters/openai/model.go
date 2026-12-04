@@ -77,8 +77,11 @@ func budgetMiddleware() option.Middleware {
 }
 
 // Stream starts one model invocation for req and returns its event
-// stream. Requests carrying failure notices, or naming no model, are
-// rejected before any provider request is made.
+// stream. Requests naming no model are rejected before any provider
+// request is made. Requests carrying failure notices that cannot be
+// represented are likewise rejected, with ErrFailureNotices;
+// representable notices are rendered as a labeled annotation on the
+// current user message (see buildParams).
 //
 // The request is executed through the SDK's public lower-level
 // entry point with the raw response as the destination, and the
@@ -91,9 +94,6 @@ func budgetMiddleware() option.Middleware {
 func (m *Model) Stream(ctx context.Context, req model.Request) (model.Stream, error) {
 	if ctx == nil {
 		return nil, errors.New("openai: nil context")
-	}
-	if len(req.FailureNotices) > 0 {
-		return nil, ErrFailureNotices
 	}
 	if strings.TrimSpace(req.ModelRef) == "" {
 		return nil, ErrEmptyModelRef

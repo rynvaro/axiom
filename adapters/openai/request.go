@@ -24,6 +24,13 @@ import (
 // used as the CallID within this response, and the engine correlates
 // the assistant call with its result by that ID. The Kernel alone
 // owns history assembly and tool execution.
+//
+// When the request carries failure notices, they are rendered as a
+// labeled, JSON-escaped annotation appended to the current user
+// message (see noticesAnnotation): the original utterance is
+// preserved verbatim and no new message is created. A request
+// whose notices cannot be represented is rejected with
+// ErrFailureNotices before any provider request is made.
 func buildParams(req model.Request, disableUsage bool) (openai.ChatCompletionNewParams, error) {
 	params := openai.ChatCompletionNewParams{
 		Model: openai.ChatModel(req.ModelRef),
@@ -33,13 +40,32 @@ func buildParams(req model.Request, disableUsage bool) (openai.ChatCompletionNew
 			IncludeUsage: param.NewOpt(true),
 		}
 	}
-	messages := make([]openai.ChatCompletionMessageParamUnion, 0, len(req.Messages))
-	for i := range req.Messages {
-		msg, err := convertMessage(&req.Messages[i])
+	annotation := ""
+	target := -1
+	if len(req.FailureNotices) > 0 {
+		var err error
+		annotation, target, err = noticesAnnotation(req)
 		if err != nil {
 			return openai.ChatCompletionNewParams{}, err
 		}
-		messages = append(messages, msg)
+	}
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, len(req.Messages))
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		if i == target {
+			// Copy before appending: the request owns its
+			// messages, and the annotation belongs to the
+			// derived wire request only, never to canonical
+			// history.
+			annotated := *msg
+			annotated.Text = msg.Text + annotation
+			msg = &annotated
+		}
+		converted, err := convertMessage(msg)
+		if err != nil {
+			return openai.ChatCompletionNewParams{}, err
+		}
+		messages = append(messages, converted)
 	}
 	params.Messages = messages
 	tools := make([]openai.ChatCompletionToolUnionParam, 0, len(req.Tools))

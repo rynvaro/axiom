@@ -19,8 +19,16 @@
 // headers. Wire fields the adapter consumes are strictly validated
 // from their raw JSON text before use, and each invocation is
 // bounded (total input, per-call arguments, call count). Sessions
-// carrying failure notices cannot continue through this adapter:
-// Chat Completions has no compliant representation for them, so such
-// requests are rejected before any provider request is made. See
-// README.md for the full contract, configuration, and limitations.
+// carrying failure notices are rendered as a labeled, JSON-escaped
+// annotation on the current user message: the original utterance is
+// preserved verbatim and the notices travel as explicitly labeled
+// kernel-origin runtime data, never as a new message. Notices that
+// cannot be represented (no current user message, failed
+// validation, or an encoded annotation over the 64 KiB bound) are
+// rejected with ErrFailureNotices before any provider request is
+// made. The user role can contain instructions, so the label and
+// the encoding are a representational distinction, not a security
+// guarantee: the encoding is not a prompt-injection or
+// secret-safety guarantee. See README.md for the full contract,
+// configuration, and limitations.
 package openai
