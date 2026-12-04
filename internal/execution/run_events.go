@@ -100,26 +100,30 @@ func (r *runState) emitMessageCompleted(committed domain.RunSnapshot, msgID stri
 	}
 }
 
-// emitTerminal emits the terminal event for a committed terminal
-// snapshot: run.completed with the terminal Result, run.failed or
-// run.cancelled with the terminal Failure. It follows the atomic
-// terminal commit; only the exceptional store-failure path emits a
-// run.failed event with unpersisted state, and that path emits it
-// directly instead of through here.
-func (r *runState) emitTerminal(committed domain.RunSnapshot) {
-	switch committed.Status {
+// emitTerminal emits the terminal event for a terminal snapshot:
+// run.completed with the terminal Result, run.failed or
+// run.cancelled with the terminal Failure. It is called only by
+// resolve, after the terminal snapshot is published under the handle
+// lock, so a consumer that observes the terminal event is guaranteed
+// that a subsequent Cancel returns false. For a normal terminal
+// snapshot it follows the atomic terminal commit; for the exceptional
+// store-failure path the snapshot is unpersisted live state, and the
+// event still describes that unpersisted state — GetRun exposes only
+// the last persisted snapshot.
+func (r *runState) emitTerminal(terminal domain.RunSnapshot) {
+	switch terminal.Status {
 	case domain.RunStatusCompleted:
-		result := resultFromSnapshot(committed)
+		result := resultFromSnapshot(terminal)
 		r.emit(event.EventRunCompleted, func(ev *event.Event) {
 			ev.Result = &result
 		})
 	case domain.RunStatusFailed:
-		failure := committed.Failure
+		failure := terminal.Failure
 		r.emit(event.EventRunFailed, func(ev *event.Event) {
 			ev.Failure = failure
 		})
 	case domain.RunStatusCancelled:
-		failure := committed.Failure
+		failure := terminal.Failure
 		r.emit(event.EventRunCancelled, func(ev *event.Event) {
 			ev.Failure = failure
 		})
