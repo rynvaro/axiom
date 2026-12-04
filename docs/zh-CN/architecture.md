@@ -29,7 +29,7 @@ Axiom 是独立的执行库，而不是空壳或完整产品。最小执行单�
 
 共享执行词汇仍归属 `domain`（仅标准库）；`store`、`model`、`tool`、`event` 拥有各自聚焦的端口契约。根包 `axiom` 拥有公共 `Kernel`、`NewKernel`、`Start`、`GetRun` 及唯一公共 `RunHandle` 接口、依赖组装和面向宿主的错误映射。A0（[Issue #26](https://github.com/rynvaro/axiom/issues/26)、[PR #27](https://github.com/rynvaro/axiom/pull/27)）将内聚的 Run 准入与启动流程、执行状态、模型/工具循环、事件、终态处理及具体 Handle 放入 `internal/execution`。具体 Handle 通过 Go 结构化接口满足根包接口；引擎不导入根包或具体适配器。根包与引擎均可导入公共领域与端口包。根包、执行引擎与 `tool` 共用 `internal/nilcheck`，该叶子包仅依赖标准库；各调用方保留自身的校验与错误策略。宿主、适配器及示例仅使用相关公共包。这一实现组织方式保持[提案 0002](proposals/0002-package-architecture.md)及上图所示逻辑架构不变。
 
-内存 Store 适配器在 `store/memory` 中：每个 Session 一个条目，各有自己的锁，持有其 Run 与 Session 快照；终态发布规则是纯函数 `store.TerminalHistory`，供未来适配器共用。
+内存 Store 适配器在 `store/memory` 中：每个 Session 一个条目，各有自己的锁，持有其 Run 与 Session 快照；终态发布规则是纯函数 `store.TerminalHistory`，供未来适配器共用。可选 `store.SessionDeleter` 能力（提案 0005）允许宿主删除空闲 Session 聚合，保持必选 Store 接口、独占权检查及不同 Session 的独立并发。宿主生命周期准入与保留策略留在 Kernel 外。`tool.PublicError`（提案 0004）复用现有 Executor 错误与 ToolResult 路径，不引入新的执行边界。
 
 ## 3. 领域模型
 
