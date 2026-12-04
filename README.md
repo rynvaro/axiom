@@ -127,6 +127,8 @@ func main() {
 
 The [interactive Chat example](examples/chat/README.md) shows a real multi-turn Session against an OpenAI-compatible endpoint: one Run per user turn, committed-history assembly, tool calls, and cancellation.
 
+The [Streaming example](examples/streaming/README.md) shows one bounded Run consumed incrementally through its live event stream: text deltas and model/tool lifecycle events while the Run is in flight, with the authoritative result from Wait.
+
 Closing the event stream, cancelling a read or overflowing the event buffer does not cancel the Run. A nil error from `Wait` means the wait succeeded; check the terminal status and final message separately.
 
 ### Core API
