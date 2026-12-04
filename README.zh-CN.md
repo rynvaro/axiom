@@ -127,6 +127,12 @@ func main() {
 
 关闭事件流、取消读取或缓冲区溢出不会取消 Run。`Wait` 返回 nil error 只表示等待成功，仍需检查 Run 的终态和最终消息。
 
+### 可选集成能力
+
+- `tool.PublicError` 允许已注册执行器显式授权有界、安全的失败消息；普通错误仍会脱敏。见[提案 0004](docs/proposals/0004-public-tool-errors.md)。
+- 宿主可通过对内存 Store 的类型断言发现 `store.SessionDeleter`，删除空闲 Session 聚合。活跃独占权不可删除；宿主准入与生命周期身份仍由外围管理。见[提案 0005](docs/proposals/0005-session-deletion.md)。
+- [OpenAI 兼容适配器](adapters/openai/README.zh-CN.md) 将保留失败通知渲染为带标签的 JSON 运行时数据，不修改原始历史，不可表示的通知在 I/O 前拒绝。
+
 ### 核心 API
 
 | API | 用途 |
@@ -172,7 +178,7 @@ MCP、RAG、长期记忆、语义压缩、跨进程恢复、审批策略、分�
 | [开发约束](AGENTS.md) | 人类及 AI 贡献者规范（英文权威版本） |
 | [贡献指南](docs/zh-CN/contributing.md) | Issue、分支、PR 和审查流程 |
 
-英文是设计的权威版本。中文同步维护。内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。包划分遵循[提案 0002](docs/proposals/0002-package-architecture.md)：`domain`（共享执行词汇——身份、配置、记录、生命周期、Usage、错误、校验、拷贝辅助；仅标准库）、`store`（持久化接口：Store 接口与 Commit 信封；`store.TerminalHistory` 是共用的终态发布规则，`store/memory` 是内存适配器）、`model`（模型接口：Model/Stream 接口、Request/Event/FinishReason；测试用的确定性脚本模拟模型在 model_fake_test.go）、`tool`（工具接口：Registry/Executor 接口、ErrToolInvariant、StaticRegistry、严格的 Draft 2020-12 子集校验，含一次编译的 Prepare/PreparedValidator，后端为 santhosh-tekuri/jsonschema/v6）、`event`（Run 事件流：Stream/Event/Type、流哨兵、有界进程内 RunStream）与根包 `axiom`（Kernel 公共 API、Start、GetRun 及唯一公共 RunHandle 接口）。私有单 Run 引擎（含准入与具体 Handle 实现）位于 `internal/execution`。`internal/nilcheck` 是仅依赖标准库、职责限定的 typed-nil 判断机制，由根包、执行引擎和工具注册共同使用。适配器依赖公共契约；内核不导入具体适配器包，示例仅使用公共包。第一个具体适配器是 `adapters/openai`，即模型接口的 OpenAI 兼容 Chat Completions 适配器。包边界详见[架构设计](docs/zh-CN/architecture.md#2-分层与依赖)。不新增投机性包。
+英文是设计的权威版本。中文同步维护。内核采用 Go（最低 Go 1.26），Module 为 `github.com/rynvaro/axiom`，详见[技术决策](docs/zh-CN/decisions/0001-go.md)。包划分遵循[提案 0002](docs/proposals/0002-package-architecture.md)：`domain`（共享执行词汇——身份、配置、记录、生命周期、Usage、错误、校验、拷贝辅助；仅标准库）、`store`（持久化接口：Store 接口、可选 SessionDeleter 与 Commit 信封；`store.TerminalHistory` 是共用的终态发布规则，`store/memory` 是内存适配器）、`model`（模型接口：Model/Stream 接口、Request/Event/FinishReason；测试用的确定性脚本模拟模型在 model_fake_test.go）、`tool`（工具接口：Registry/Executor 接口、ErrToolInvariant、PublicError、StaticRegistry、严格的 Draft 2020-12 子集校验，含一次编译的 Prepare/PreparedValidator，后端为 santhosh-tekuri/jsonschema/v6）、`event`（Run 事件流：Stream/Event/Type、流哨兵、有界进程内 RunStream）与根包 `axiom`（Kernel 公共 API、Start、GetRun 及唯一公共 RunHandle 接口）。私有单 Run 引擎（含准入与具体 Handle 实现）位于 `internal/execution`。`internal/nilcheck` 是仅依赖标准库、职责限定的 typed-nil 判断机制，由根包、执行引擎和工具注册共同使用。适配器依赖公共契约；内核不导入具体适配器包，示例仅使用公共包。第一个具体适配器是 `adapters/openai`，即模型接口的 OpenAI 兼容 Chat Completions 适配器。包边界详见[架构设计](docs/zh-CN/architecture.md#2-分层与依赖)。不新增投机性包。
 
 ## 开发验证
 

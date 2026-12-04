@@ -8,17 +8,17 @@
 
 Focus on a reliable, independently embeddable single-Run Kernel. Develop only the concrete adapters and examples necessary to exercise its contracts. Defer the final project/module organization and full Runtime composition, memory products and orchestration until their respective planning stages.
 
-Current baseline: main at `ee13232a74d38c3ef781540f8c037cdc675ad4d5` (PR #38 merged). A0 (#26/#27) and the test organization follow-up (#28/#29) are complete. A1 (#30/#38) is complete, including the model protocol-error signal (#36/#37) and explicit tool-call order (#39/#40). The A0 implementation evidence below remains a historical record. All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. The following inventory reflects the current code and prior reviewed evidence, not a fresh execution of the Go test suite.
+Current baseline: main at `a7facc74a791515613424c0d2a7d0fd788606fb7` (PR #55 merged). A0 (#26/#27, #28/#29), A1 (#30/#38, #36/#37, #39/#40), Chat (#31/#42) and Streaming (#32/#43) are complete. Terminal publication ordering (#44/#45), public tool errors (#47/#50/#53, Proposal 0004), optional idle Session deletion (#48/#52/#54, Proposal 0005) and retained failure-notice adapter support (#46/#55) are merged. Historical evidence below remains historical. All scoped v0.0.1 implementation tasks in [tracker #1](https://github.com/rynvaro/axiom/issues/1) are complete; release acceptance and publication remain separate. This inventory reflects reviewed code, not a fresh execution of the combined main test suite.
 
 | Area | Implemented | Current limitation |
 | --- | --- | --- |
 | Execution | AgentDefinition, frozen RunConfig, bounded model/tool loop, legal transitions and recorded Steps | No pause, resume, checkpoint recovery or automatic retry. |
 | Session and context | Session isolation, ordered committed history, request assembly, failure-history policy | In-process Store only; no context transformation contract, history pruning or summary. |
-| Model | Normalized Model/Stream ports, text/tool argument deltas, explicit tool-call ordinals, finish reasons, Usage, OpenAI-compatible streaming adapter | Single-choice text/function profile; published failure notices rejected; DeepSeek smoke-tested, other providers not live-verified. |
-| Tools | Registry, strict schema validation, correlated tool results, serial execution | No generic idempotency, reconciliation or parallel tools. |
-| State | Store port, memory adapter, atomic Session reservation and revision-checked commits | No durable backend or cross-process execution ownership/recovery. |
+| Model | Normalized Model/Stream ports, text/tool argument deltas, explicit tool-call ordinals, finish reasons, Usage, OpenAI-compatible streaming adapter | Single-choice text/function profile; labeled JSON failure notices supported (64 KiB encoded annotation limit; unrepresentable requests rejected); DeepSeek smoke-tested, other providers not live-verified. |
+| Tools | Registry, strict schema validation, correlated tool results, serial execution, explicit `tool.PublicError` | No generic idempotency, reconciliation or parallel tools. |
+| State | Store port, memory adapter, atomic Session reservation and revision-checked commits, optional `store.SessionDeleter` | No durable backend or cross-process execution ownership/recovery. |
 | Events and control | Start, Events, Wait, Cancel, GetRun, ordered bounded live stream, deadlines and step limits | Single live consumer; no durable replay; Usage accounting, not token-budget enforcement. |
-| Verification | Offline Calculator, deterministic Kernel and adapter integration tests, reported DeepSeek live smoke test | Dedicated Chat and Streaming examples (#31/#32) and independent domain integration remain pending. |
+| Verification | Offline Calculator, Chat and Streaming, deterministic Kernel/adapter/example tests, reported DeepSeek smoke checks | Combined-main verification and independent application integration remain pending. |
 
 Current contracts and the [accepted package design](../proposals/0002-package-architecture.md) stay in force. Do not change them merely because a future candidate appears below.
 
@@ -30,7 +30,7 @@ Priorities express current judgment, not version commitments or dates. A candida
 | --- | --- | --- | --- |
 | P0 / 1 | Private execution engine extraction | Root public API + internal/execution | Complete: #26/#27 merged; tests reorganized by #28/#29. |
 | P0 / 2 | Real model adapter | Outside Kernel; required validation companion | Complete: #30/#38 merged; protocol-error and Ordinal dependencies #36/#39 integrated. |
-| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Ready: #31 Chat and #32 Streaming; A1 dependency satisfied. |
+| P0 / 3 | Real execution validation | Example / consumer outside Kernel | Complete: #31/#42 Chat and #32/#43 Streaming; independent application validation remains. |
 | P0 / 4 | Context processing contract | Kernel mechanism, external policies | Determine whether existing Model wrapping is sufficient; design a minimal extension only for unmet needs. |
 | P0 / 5 | Durable state and recovery design | Kernel + Store contract; backend outside Kernel | Define persistence, safe checkpoints, ownership, interruption and uncertain effects together before selecting implementation steps. |
 | P1 / 6 | Persistent Store implementation | Concrete backend outside Kernel | Validate required atomicity and durable state with a minimal local backend, e.g. SQLite, after the relevant contract decision. |
@@ -100,13 +100,15 @@ The Kernel already owns `model.Model`, `model.Stream` and normalized requests/ev
 
 **Status: complete.** [Issue #30](https://github.com/rynvaro/axiom/issues/30) and [PR #38](https://github.com/rynvaro/axiom/pull/38) are merged at `ee13232`. The adapter lives in `adapters/openai/` in the root module and uses the pinned official OpenAI Go SDK's Chat Completions request API and public SSE decoder. Kernel and ports do not import the adapter or SDK. The accepted model protocol-error signal (Proposal 0003, #36/#37) and provider-neutral tool-call Ordinal (#39/#40) are implemented; no adapter reorder buffer is required.
 
-Implemented profile: explicit host-supplied BaseURL/APIKey and frozen Run ModelRef, single-choice text/function tools, ordered history and correlated results, incremental/interleaved fragments, strict finish plus `[DONE]`, actual/unknown Usage, context cancellation, response limits, safe errors and no automatic retries. Published FailureNotices are rejected before I/O rather than silently dropped or elevated. The default Isolate failure-history policy allows later turns after a failed Run. See the [adapter README](../../adapters/openai/README.md) for exact configuration, limits and supported profile.
+Implemented profile: explicit host-supplied BaseURL/APIKey and frozen Run ModelRef, single-choice text/function tools, ordered history and correlated results, incremental/interleaved fragments, strict finish plus `[DONE]`, actual/unknown Usage, context cancellation, response limits, safe errors and no automatic retries. Initially published FailureNotices were rejected before I/O. #46/#55 now renders them as labeled JSON runtime data on the current user message in the derived wire request, preserving canonical history. Unrepresentable notices (including missing anchors and annotations over 64 KiB) are rejected before I/O; encoding is not a prompt-injection guarantee. A later Isolate Run still receives previously retained notices. See the [adapter README](../../adapters/openai/README.md) for exact configuration, limits and supported profile.
 
-Verification record: PR #38 reports passing local gofmt/vet/test/race/build on Go 1.26.11 and 1.27.4 (275 top-level tests, 552 including subtests), normal and cached-offline Calculator, and deterministic local adapter/Kernel fixtures. The reported DeepSeek smoke check on 2026-12-04 covered text streaming and a calculator tool round trip; one earlier model invocation failed for an unconfirmed reason. OpenAI itself was not live-verified. The PR also discloses an uncaptured transient test-failure count followed by clean reruns, and no clean-checkout execution. This plan update does not independently rerun tests or live calls. These results do not verify the future examples or all compatible providers.
+Verification record: PR #38 reports passing local gofmt/vet/test/race/build on Go 1.26.11 and 1.27.4 (275 top-level tests, 552 including subtests), normal and cached-offline Calculator, and deterministic local adapter/Kernel fixtures. The reported DeepSeek smoke check on 2026-12-04 covered text streaming and a calculator tool round trip; one earlier model invocation failed for an unconfirmed reason. OpenAI itself was not live-verified. The PR also discloses an uncaptured transient test-failure count followed by clean reruns, and no clean-checkout execution. This plan update does not independently rerun tests or live calls. These historical results do not verify later revisions or all compatible providers.
 
 ### A2. Real multi-turn streaming consumer
 
-Use the adapter to build a small CLI example with repeated Start calls using the same SessionID and AgentID, optional live Events consumption and authoritative Wait. Validate history, correlated tool calls and results, actual incremental output, errors and cancellation. Demonstrate a different Session independently when useful. Do not duplicate the Agent Loop or manually maintain the transcript.
+**Status: complete.** [Chat #31/#42](https://github.com/rynvaro/axiom/pull/42) provides sequential multi-turn Runs in one Session, automatic history and tool calls. [Streaming #32/#43](https://github.com/rynvaro/axiom/pull/43) provides incremental live Events and authoritative Wait; a gated local endpoint verifies output before completion. Both reuse the public API without duplicating the loop. Their PRs report local verification and DeepSeek smoke checks; OpenAI itself remains not live-verified.
+
+**Integration-driven follow-ups (merged):** #44/#45 unifies live terminal publication and Cancel acceptance; #50/#53 adds bounded, explicitly authorized `tool.PublicError` while preserving default sanitization; #52/#54 adds optional idle Session deletion with host-owned lifecycle identity and no required Store change; #46/#55 completes failure-notice rendering. The implementation PRs report passing local checks on Go 1.26.11 and 1.27.4. #55 discloses a prior unreproduced deadline-test failure with unknown cause; the review fixes passed reported reruns. Combined-main verification has not been recorded at this baseline. See tracker #1 for the release gate.
 
 A minimal HTTP/SSE example may follow if it reveals a real consumer need; it is not part of the Kernel. A small KubeCause read-only diagnostic path is a useful additional validation consumer, not a requirement to migrate the entire application or wait for all later capabilities.
 
@@ -121,7 +123,7 @@ Design questions:
 - How can external context providers supply data without silently changing the Run's frozen configuration, authorization or persisted transcript?
 - What deterministic default preserves current behavior when no processor is configured?
 
-Acceptance direction: a minimal reviewed contract plus one representative policy (such as bounded history selection) proving the extension works. Summarization algorithms, embeddings, RAG and long-term memory backends remain outside the Kernel; no full memory subsystem is authorized here.
+Acceptance direction (#33): evaluate an existing Model wrapper first; record that no new Kernel contract is needed if it suffices, otherwise propose the smallest missing contract. Use one representative policy (such as bounded history selection). Preserve the RunID/MessageID anchor of each retained failure notice when deriving context for the OpenAI adapter, or reject an unrepresentable derived request. The notice bound is not a general context-budget policy. Summarization algorithms, embeddings, RAG and long-term memory backends remain outside the Kernel; no full memory subsystem is authorized here.
 
 ### A4. Examples and integration validation
 
@@ -130,19 +132,19 @@ Keep runnable examples outside the Kernel. The following is an explicit example 
 | Example | Status / priority | Purpose and acceptance direction |
 | --- | --- | --- |
 | [`examples/calculator/`](../../examples/calculator/) | Implemented | Offline, deterministic model → tool → model run using the public API and an actual tool execution. Retain as a regression example with no provider credentials. |
-| `examples/chat/` | Ready / P0 ([#31](https://github.com/rynvaro/axiom/issues/31)) | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
-| `examples/streaming/` | Ready / P0 ([#32](https://github.com/rynvaro/axiom/issues/32)) | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
+| [`examples/chat/`](../../examples/chat/) | Implemented ([#31](https://github.com/rynvaro/axiom/issues/31)) | Real model, repeated Runs in one Session, automatic committed-history assembly and tool calls. Show Start, Wait, error handling and cancellation without implementing another Agent Loop. |
+| [`examples/streaming/`](../../examples/streaming/) | Implemented ([#32](https://github.com/rynvaro/axiom/issues/32)) | Focused real-model single-Run example showing incremental text via Events, model/tool lifecycle events, provisional versus final text, and the independent authoritative Wait result. |
 | `examples/http-sse/` | Candidate / P1 | Minimal host-side HTTP/SSE bridge demonstrating event forwarding, disconnect/cancellation policy and final outcome handling. No HTTP server dependency in the Kernel. |
 
 ```text
 examples/
 ├── calculator/    # Implemented: offline tool execution
-├── chat/          # P0: real model and multi-turn Session
-├── streaming/     # P0: live text and execution events
+├── chat/          # Implemented: real model and multi-turn Session
+├── streaming/     # Implemented: live text and execution events
 └── http-sse/      # P1 candidate: HTTP/SSE integration
 ```
 
-Chat and streaming exercise the real-consumer goals in A2; their A1 dependency is satisfied. The example host explicitly reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL` and supplies configuration/ModelRef to the adapter and Kernel; the adapter does not read ambient SDK environment defaults. Chat uses sequential interactive input, explicit active-Run cancellation/exit handling and default Isolate failure history. Streaming distinguishes Run, event-observation and wait contexts; a gated local HTTP SSE fixture must prove incremental example output through the real adapter before completion. Stopping observation does not automatically cancel the Run. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include English-only run instructions, configuration and limitations (examples are documented in English only, per maintainer direction 2026-12-04), deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
+Chat and streaming exercise the real-consumer goals in A2; their A1 dependency is satisfied. The example host explicitly reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL` and supplies configuration/ModelRef to the adapter and Kernel; the adapter does not read ambient SDK environment defaults. Chat uses sequential interactive input, explicit active-Run cancellation/exit handling and default Isolate failure history. Streaming distinguishes Run, event-observation and wait contexts; a gated local HTTP SSE fixture proves incremental example output through the real adapter before completion. Stopping observation does not automatically cancel the Run. Keep each example focused on its distinct usage pattern; reuse the adapter and avoid duplicated protocol or execution logic. The HTTP/SSE candidate follows the basic streaming example when a consumer need justifies it. Each new example should include English-only run instructions, configuration and limitations (examples are documented in English only, per maintainer direction 2026-12-04), deterministic verification where appropriate, and optional live verification with credentials supplied by the user (never committed). Report actual execution evidence separately from planned behavior; do not require live credentials in the normal test suite.
 
 ## 4. Stage B — durable execution and control
 
@@ -179,12 +181,12 @@ Do not implement Manager, Planner, DAG, Scheduler, Worker Pool, multi-Agent coor
 | Overall direction | Kernel-first composable runtime; Kernel remains independently usable. | Final Go module/repository organization, optional facade. |
 | Immediate scope | Finish the Kernel mechanisms and validate with necessary adapters/examples. | Detailed scope of each new feature and version. |
 | Execution engine layout | A0 implementation in PR #27: private `internal/execution`, root public API, shared `internal/nilcheck`; error mapping remains at root. | None for A0; reviewed and merged. |
-| Model adapters | A1 #30/#38 complete: OpenAI-compatible Chat Completions in the root module, provider-specific implementation outside Kernel. | Further provider verification, faithful failure-notice representation if needed. |
+| Model adapters | A1 #30/#38 complete: OpenAI-compatible Chat Completions in the root module, provider-specific implementation outside Kernel. | Further provider verification and evidence-driven context selection; failure notices supported by #55. |
 | Memory/context | Kernel owns history and necessary generic extension mechanisms; policies outside. | Whether existing wrappers suffice and precise safe processing contract. |
 | Recovery | Correct resume/ownership/state transitions require Kernel/Store primitives; coordination outside. | Recovery contract, backend semantics, uncertain side effects. |
 | Orchestration | Outside single-Run Kernel. | Later independent planning. |
 
-**Next discussion:** implement and review #31 Chat and #32 Streaming (A2/A4), then finalize #33 Context processing design from real consumer evidence; discuss durable-state design at the appropriate gate. The ordering is a working priority, not permission to implement all stages now.
+**Next discussion:** validate the merged baseline with independent consumers, especially Loreframe or KubeCause; evaluate #33 Context processing using that evidence before introducing any new Kernel interface. Durable-state design remains a separate workstream. This is a working priority, not implementation or release authorization.
 
 ## 7. Maintenance workflow
 

@@ -4,7 +4,7 @@
 
 For long-term direction see [Vision](vision.md); for the current Kernel-focused discussion, see the [Kernel plan](plans/kernel.md). Future candidates there do not change the v0.0.1 scope.
 
-All items below are planned, not shipped. Priorities are dependency order, not delivery dates.
+Checked items are implemented or completed decisions, not a published release. Unchecked items and later candidates are planned. Priorities are dependency order, not delivery dates.
 
 ## Phase 0 — design baseline
 
@@ -29,6 +29,8 @@ All items below are planned, not shipped. Priorities are dependency order, not d
 - [x] Final result (issue #9).
 - [x] Public API, cancellation and end-to-end offline tests (issue #10).
 - [x] Minimal example; optional real model adapter outside the kernel dependency graph (issue #10).
+
+Reviewed integration follow-ups are merged: Chat/Streaming (#42/#43), terminal publication (#45), public tool errors (#53), optional idle Session deletion (#54), and retained failure notices (#55). See the [Kernel plan](plans/kernel.md) for evidence, scope and remaining verification. Release acceptance in #1 remains open; no tag is authorized here.
 
 **Exit gate:** an offline model → tool → model run completes, emits events, records state, and handles errors, cancellation and budgets according to the specification.
 
