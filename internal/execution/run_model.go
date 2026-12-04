@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/rynvaro/axiom/domain"
-	"github.com/rynvaro/axiom/event"
 	"github.com/rynvaro/axiom/internal/nilcheck"
 	"github.com/rynvaro/axiom/model"
 )
@@ -365,11 +364,11 @@ func (r *runState) assistantMessage(resp *modelResponse) domain.Message {
 // commitAssistant commits one assembled model response. For a final
 // stop response it performs the single atomic assistant message +
 // model step + usage + Completed commit: there is no second terminal
-// write. It then emits model.completed, message.completed and
-// run.completed in that order and resolves the Run. For a tool_calls
-// response it commits the assistant message and emits
-// model.completed and message.completed; the loop continues with the
-// tool batch.
+// write. It then emits model.completed and message.completed in that
+// order and resolves the Run through the unified finalizer, which
+// publishes run.completed. For a tool_calls response it commits the
+// assistant message and emits model.completed and message.completed;
+// the loop continues with the tool batch.
 //
 // It returns (true, nil) when the Run resolved terminal, (false,
 // nil) to continue with the tool batch, or (false, failure) when the
@@ -398,10 +397,6 @@ func (r *runState) commitAssistant(resp *modelResponse) (bool, *runFailure) {
 		}
 		r.emitModelCompleted(resp.stepID, resp.usage)
 		r.emitMessageCompleted(committed, resp.msgID)
-		result := resultFromSnapshot(committed)
-		r.emit(event.EventRunCompleted, func(ev *event.Event) {
-			ev.Result = &result
-		})
 		r.resolve(committed)
 		return true, nil
 	}

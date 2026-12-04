@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/rynvaro/axiom/domain"
-	"github.com/rynvaro/axiom/event"
 )
 
 // storageError is the fixed safe error for a failed store operation
@@ -61,7 +60,8 @@ func (r *runState) terminateFailure(f *runFailure) {
 // terminal decision, the context outcome wins: cancellation or a
 // deadline observed before the terminal commit takes precedence over
 // any other failure. On terminal commit failure the exceptional
-// cleanup path applies.
+// cleanup path applies. The terminal event is emitted by resolve,
+// after the terminal snapshot is published under the handle lock.
 func (r *runState) terminate(status domain.RunStatus, failure *domain.RunError) {
 	if err := r.ctx.Err(); err != nil {
 		status, failure = contextOutcome(r.ref, err)
@@ -77,7 +77,6 @@ func (r *runState) terminate(status domain.RunStatus, failure *domain.RunError) 
 		r.terminateExceptional()
 		return
 	}
-	r.emitTerminal(committed)
 	r.resolve(committed)
 }
 
@@ -97,7 +96,6 @@ func (r *runState) terminateStorage() {
 		r.terminateExceptional()
 		return
 	}
-	r.emitTerminal(committed)
 	r.resolve(committed)
 }
 
@@ -109,7 +107,9 @@ func (r *runState) terminateStorage() {
 // LoadSession.ActiveRunID to see whether the reservation was
 // released. The in-memory terminal snapshot is Failed with no
 // authoritative final output; GetRun still shows the last persisted
-// nonterminal snapshot.
+// nonterminal snapshot. resolve publishes the live snapshot and
+// emits the run.failed event; the event still describes unpersisted
+// state, and no terminal write is retried.
 func (r *runState) terminateExceptional() {
 	cleanupFailed := false
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -138,26 +138,36 @@ func (r *runState) terminateExceptional() {
 	// text is exposed.
 	snap.Usage = r.usage
 	finalizeRunningSteps(&snap, domain.RunStatusFailed, failure)
-	r.emit(event.EventRunFailed, func(ev *event.Event) { ev.Failure = failure })
 	r.resolve(snap)
 }
 
-// resolve publishes the terminal snapshot and closes done. The
+// resolve is the single terminal finalizer: every terminal path
+// ends here, exactly once. It publishes the immutable terminal
+// snapshot under the handle lock first, so a consumer that observes
+// the terminal event (or the normal end of the stream after it) is
+// guaranteed that a subsequent Cancel returns false: Cancel
+// consults the published snapshot. The terminal event is emitted
+// after publication, and only then is the lifetime context released
+// and done closed, so Wait readiness never precedes event emission
+// and never depends on the consumer draining the stream. The
 // lifetime context is released before done closes, so a Wait that
 // observes done always finds the adapter-visible contexts ended:
 // the lifetime context is the parent of every invocation context
 // the Run handed out. The terminal result is published before done
-// is closed, so a Wait that observes done always finds it. Resolve
-// is idempotent by construction: the loop resolves exactly once, and
-// the Once guards a programming error from closing done twice.
+// is closed, so a Wait that observes done always finds it. The
+// snapshot is cloned first, so resolve never retains an alias to
+// the caller's snapshot. Resolve is idempotent by construction:
+// the loop resolves exactly once, and the Once guards a programming
+// error from closing done twice.
 func (r *runState) resolve(snap domain.RunSnapshot) {
 	r.resolveOnce.Do(func() {
-		r.cancel()
 		terminal := snap.Clone()
 		r.mu.Lock()
 		r.terminal = &terminal
-		close(r.done)
 		r.mu.Unlock()
+		r.emitTerminal(terminal)
+		r.cancel()
+		close(r.done)
 	})
 }
 

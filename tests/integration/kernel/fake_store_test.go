@@ -42,6 +42,7 @@ type failingStore struct {
 	terminalCommits int
 	abortRuns       int
 	gateTerminal    *scriptGate
+	gateAbort       *scriptGate
 }
 
 // newFailingStore wraps base with failure controls off.
@@ -83,7 +84,19 @@ func (s *failingStore) AbortRun(ctx context.Context, ref domain.RunRef) error {
 	s.mu.Lock()
 	s.abortRuns++
 	fail := s.failAbortRun
+	// One-shot: only the first AbortRun waits at the gate, so a
+	// retried cleanup cannot hang the test.
+	gate := s.gateAbort
+	s.gateAbort = nil
 	s.mu.Unlock()
+	if gate != nil {
+		gate.arrive()
+		select {
+		case <-gate.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if fail {
 		return errors.New("store: fake abort failure")
 	}
@@ -172,4 +185,13 @@ func (s *failingStore) setTerminalGate(gate *scriptGate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gateTerminal = gate
+}
+
+// setAbortGate parks the first AbortRun at gate until the test
+// releases it or its context ends. It must be called before the Run
+// starts.
+func (s *failingStore) setAbortGate(gate *scriptGate) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gateAbort = gate
 }
