@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,6 +56,22 @@ func toolCallAnswer(callID, name, args string) string {
 	argsJSON, _ := json.Marshal(args)
 	delta := `{"tool_calls":[{"index":0,"id":"` + callID + `","type":"function","function":{"name":"` + name + `","arguments":` + string(argsJSON) + `}}]}`
 	return chunk(delta, `"tool_calls"`) + doneFrame
+}
+
+// textAndToolCallAnswer renders one round with text parts
+// followed by a tool-call announcement. The text and the call
+// belong to the same model round: the engine commits one message
+// carrying both, then executes the tool. The intermediate text is
+// provisional; the final answer comes from a later round.
+func textAndToolCallAnswer(parts []string, callID, name, args string) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(chunk(`{"content":`+strconv.Quote(p)+`}`, `null`))
+	}
+	argsJSON, _ := json.Marshal(args)
+	delta := `{"tool_calls":[{"index":0,"id":"` + callID + `","type":"function","function":{"name":"` + name + `","arguments":` + string(argsJSON) + `}}]}`
+	b.WriteString(chunk(delta, `"tool_calls"`))
+	return b.String() + doneFrame
 }
 
 // floodToolCallAnswer renders one round with n single-character
@@ -145,6 +162,9 @@ func (r wireRequest) toolResultCallID() string {
 //   - "What is 12 + 30?" calls the calculator on the first
 //     invocation and answers with the sum in two deltas once the
 //     request carries that turn's tool result "42".
+//   - "mixed please" answers the first invocation with
+//     intermediate text plus a calculator call in one round, then
+//     with the sum once the request carries the tool result.
 //   - "flood please" answers the first invocation with 300
 //     single-character deltas plus a calculator call, then with
 //     the sum once the request carries the tool result.
@@ -155,6 +175,14 @@ func (r wireRequest) toolResultCallID() string {
 // writes its first delta, flushes, and blocks until releaseHold
 // is called: a delta reaches the consumer while the invocation
 // is still open. holding closes when the fixture enters the hold.
+//
+// The flood gate holds the first flood response until
+// openFloodGate is called: the consumer must have entered its
+// first-event hook before the provider floods the queue, or the
+// buffer could overflow before the first event is read.
+// floodGate and release are both closed by idempotent cleanup,
+// so a test that fails before opening them cannot leave the
+// handler blocked past cleanup.
 type fixtureServer struct {
 	mu         sync.Mutex
 	requests   int
@@ -164,6 +192,8 @@ type fixtureServer struct {
 	release    chan struct{}
 	holdOnce   sync.Once
 	relOnce    sync.Once
+	floodGate  chan struct{}
+	floodOnce  sync.Once
 	second     chan struct{}
 	server     *httptest.Server
 }
@@ -171,9 +201,10 @@ type fixtureServer struct {
 func newFixtureServer(t *testing.T) *fixtureServer {
 	t.Helper()
 	f := &fixtureServer{
-		holding: make(chan struct{}),
-		release: make(chan struct{}),
-		second:  make(chan struct{}),
+		holding:   make(chan struct{}),
+		release:   make(chan struct{}),
+		floodGate: make(chan struct{}),
+		second:    make(chan struct{}),
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.server.Close)
@@ -185,6 +216,14 @@ func newFixtureServer(t *testing.T) *fixtureServer {
 // releasing must not leave the handler blocked past cleanup.
 func (f *fixtureServer) releaseHold() {
 	f.relOnce.Do(func() { close(f.release) })
+}
+
+// openFloodGate lets a held flood response start. It is safe to
+// call more than once and safe to register as cleanup: a test
+// that fails before the consumer enters its first-event hook
+// must not leave the handler blocked past cleanup.
+func (f *fixtureServer) openFloodGate() {
+	f.floodOnce.Do(func() { close(f.floodGate) })
 }
 
 func (f *fixtureServer) handle(w http.ResponseWriter, req *http.Request) {
@@ -211,6 +250,12 @@ func (f *fixtureServer) handle(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
+	// The flood must not start until the consumer has entered
+	// its first-event hook: without the gate the queue could
+	// overflow before the first event is read, discarding it.
+	if isFloodFirstRound(raw) {
+		<-f.floodGate
+	}
 	_, _ = w.Write([]byte(answerRequest(raw, n)))
 }
 
@@ -241,6 +286,16 @@ func isHeldAnswer(raw []byte) bool {
 	return req.lastUserText() == "What is 12 + 30?" && req.hasToolResultSinceLastUser("42")
 }
 
+// isFloodFirstRound reports whether raw is the first round for
+// "flood please", the round the flood gate applies to.
+func isFloodFirstRound(raw []byte) bool {
+	var req wireRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return false
+	}
+	return req.lastUserText() == "flood please" && !req.hasToolResultSinceLastUser("42")
+}
+
 // answerRequest renders the fixture's SSE answer for one Chat
 // Completions request body. The dispatch keys on the last user
 // message, so a tool result left in the history by an earlier turn
@@ -258,6 +313,11 @@ func answerRequest(raw []byte, n int) string {
 			return textAnswerSplit("12 + 30 = ", "42.")
 		}
 		return toolCallAnswer(fmt.Sprintf("call_calc_%d", n), "calculator", `{"a":12,"b":30}`)
+	case "mixed please":
+		if req.hasToolResultSinceLastUser("42") {
+			return textAnswerSplit("12 + 30 = ", "42.")
+		}
+		return textAndToolCallAnswer([]string{"Let me ", "add that. "}, fmt.Sprintf("call_mixed_%d", n), "calculator", `{"a":12,"b":30}`)
 	case "flood please":
 		if req.hasToolResultSinceLastUser("42") {
 			return textAnswer("12 + 30 = 42.")
@@ -325,7 +385,7 @@ func testAgent() domain.AgentDefinition {
 	}
 }
 
-func newTestHost(t *testing.T, kernel *axiom.Kernel, sessionID, prompt string, out *bytes.Buffer) *streamHost {
+func newTestHost(t *testing.T, kernel *axiom.Kernel, sessionID, prompt string, out io.Writer) *streamHost {
 	t.Helper()
 	return &streamHost{
 		kernel:    kernel,
@@ -334,6 +394,28 @@ func newTestHost(t *testing.T, kernel *axiom.Kernel, sessionID, prompt string, o
 		prompt:    prompt,
 		out:       out,
 	}
+}
+
+// gateWriter forwards writes to w and closes gate the first time
+// a write contains needle. The host writes each event with one
+// Fprintf, so the signal means that line reached the writer —
+// unlike an obsHook, which fires before the event is rendered.
+// Only the host goroutine writes; the test goroutine waits on the
+// gate and reads the underlying buffer only after the host has
+// returned, so no concurrent unsynchronized buffer read happens.
+type gateWriter struct {
+	w      io.Writer
+	needle string
+	gate   chan struct{}
+	once   sync.Once
+}
+
+func (g *gateWriter) Write(p []byte) (int, error) {
+	n, err := g.w.Write(p)
+	if bytes.Contains(p, []byte(g.needle)) {
+		g.once.Do(func() { close(g.gate) })
+	}
+	return n, err
 }
 
 // waitFor fails the test if ch does not close within the bound. The
@@ -398,11 +480,12 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 }
 
-// TestStreamingDeltaBeforeCompletion proves a text delta reaches
-// the consumer before the fixture allows the invocation (and the
-// Run) to complete: the fixture holds the answer response open
-// after its first delta, and the test observes the delta while
-// the hold is engaged.
+// TestStreamingDeltaBeforeCompletion proves a text delta is
+// WRITTEN to the example's output before the fixture allows the
+// invocation (and the Run) to complete: the fixture holds the
+// answer response open after its first delta, and the test waits
+// for the delta line to reach the writer — not merely for the
+// event to reach the consumer — while the hold is engaged.
 func TestStreamingDeltaBeforeCompletion(t *testing.T) {
 	fixture := newFixtureServer(t)
 	fixture.holdAnswer = true
@@ -410,22 +493,17 @@ func TestStreamingDeltaBeforeCompletion(t *testing.T) {
 	exec := &countingCalculator{}
 	kernel := newTestKernel(t, fixture, exec)
 	var out bytes.Buffer
-	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", &out)
+	deltaWritten := make(chan struct{})
+	gw := &gateWriter{w: &out, needle: "message.delta", gate: deltaWritten}
+	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", gw)
 
-	deltaSeen := make(chan struct{})
-	var deltaOnce sync.Once
-	host.obsHook = func(stream event.Stream, ev event.Event) {
-		if ev.Type == event.EventMessageDelta {
-			deltaOnce.Do(func() { close(deltaSeen) })
-		}
-	}
 	done := make(chan error, 1)
 	go func() { done <- host.run(context.Background()) }()
-	// The first delta must reach the consumer while the fixture
-	// is still holding the rest of the answer response: the
+	// The first delta line must be written while the fixture is
+	// still holding the rest of the answer response: the
 	// invocation is open, so the delta is genuinely incremental,
 	// not a split of a completed answer.
-	waitFor(t, deltaSeen, "the first text delta to reach the consumer")
+	waitFor(t, deltaWritten, "the first text delta to be written")
 	waitFor(t, fixture.holding, "the fixture to hold the answer response")
 	if c := fixture.count(); c != 2 {
 		t.Fatalf("provider requests = %d, want 2 (tool call, then the held answer)", c)
@@ -442,8 +520,8 @@ func TestStreamingDeltaBeforeCompletion(t *testing.T) {
 		t.Fatal("timed out waiting for the Run to finish after the release")
 	}
 	assertOrdered(t, out.String(),
-		"[live] message.delta \"12 + 30 = \"",
-		"[live] message.delta \"42.\"",
+		"[live] message.delta msg-4 \"12 + 30 = \"",
+		"[live] message.delta msg-4 \"42.\"",
 		"[live] run.completed",
 		"final: 12 + 30 = 42.",
 	)
@@ -468,16 +546,16 @@ func TestStreamingToolRoundTrip(t *testing.T) {
 	}
 	assertOrdered(t, out.String(),
 		"[live] run.started",
-		"[live] model.started",
-		"[live] model.completed",
-		"[live] message.completed (tool call: calculator)",
-		"[live] tool.started call_calc_0",
-		"[live] tool.completed call_calc_0",
-		"[live] model.started",
-		"[live] message.delta \"12 + 30 = \"",
-		"[live] message.delta \"42.\"",
-		"[live] model.completed",
-		"[live] message.completed \"12 + 30 = 42.\"",
+		"[live] model.started step-1",
+		"[live] model.completed step-1",
+		"[live] message.completed msg-2 (tool call: calculator call_calc_0)",
+		"[live] tool.started step-2 call_calc_0",
+		"[live] tool.completed step-2 call_calc_0",
+		"[live] model.started step-3",
+		"[live] message.delta msg-4 \"12 + 30 = \"",
+		"[live] message.delta msg-4 \"42.\"",
+		"[live] model.completed step-3",
+		"[live] message.completed msg-4 \"12 + 30 = 42.\"",
 		"[live] run.completed",
 		"final: 12 + 30 = 42.",
 	)
@@ -515,19 +593,105 @@ func TestStreamingToolRoundTrip(t *testing.T) {
 	}
 }
 
-// TestStreamingObservationCancelledThenWait proves ending
-// observation mid-flight does not cancel the Run: the host
-// reports the ended observation, then Wait still returns the
-// terminal result and the Run completes normally.
-func TestStreamingObservationCancelledThenWait(t *testing.T) {
+// TestStreamingIntermediateTextAndToolCall proves the
+// correlation the example is meant to teach: one model round
+// emits intermediate text AND a tool call, so the provisional
+// fragments and the committed announcement share one message ID
+// (msg-2), while the final answer is a different message (msg-4)
+// from a later round. The final output is demonstrably
+// independent of the earlier provisional text.
+func TestStreamingIntermediateTextAndToolCall(t *testing.T) {
 	fixture := newFixtureServer(t)
 	exec := &countingCalculator{}
 	kernel := newTestKernel(t, fixture, exec)
 	var out bytes.Buffer
-	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", &out)
+	host := newTestHost(t, kernel, "s1", "mixed please", &out)
+
+	if err := host.run(context.Background()); err != nil {
+		t.Fatalf("run() = %v, want nil", err)
+	}
+	assertOrdered(t, out.String(),
+		"[live] run.started",
+		"[live] model.started step-1",
+		"[live] message.delta msg-2 \"Let me \"",
+		"[live] message.delta msg-2 \"add that. \"",
+		"[live] model.completed step-1",
+		"[live] message.completed msg-2 \"Let me add that. \" (tool call: calculator call_mixed_0)",
+		"[live] tool.started step-2 call_mixed_0",
+		"[live] tool.completed step-2 call_mixed_0",
+		"[live] model.started step-3",
+		"[live] message.delta msg-4 \"12 + 30 = \"",
+		"[live] message.delta msg-4 \"42.\"",
+		"[live] model.completed step-3",
+		"[live] message.completed msg-4 \"12 + 30 = 42.\"",
+		"[live] run.completed",
+		"final: 12 + 30 = 42.",
+	)
+	// The final answer is printed after the live events, from
+	// Wait, not from observation: only one "final:" line exists,
+	// it carries the committed text, and it differs from the
+	// earlier provisional text.
+	if got := strings.Count(out.String(), "final: "); got != 1 {
+		t.Errorf("output has %d final lines, want 1", got)
+	}
+	if strings.Contains(out.String(), "final: Let me") {
+		t.Errorf("output presents intermediate text as the final answer: %q", out.String())
+	}
+	// Tool arguments are never rendered as assistant text.
+	if strings.Contains(out.String(), `"a":12`) {
+		t.Errorf("output renders tool arguments: %q", out.String())
+	}
+	calls := exec.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("executor calls = %d, want 1", len(calls))
+	}
+	if calls[0].Name != "calculator" || calls[0].Arguments != `{"a":12,"b":30}` {
+		t.Errorf("executor call = %+v, want calculator with the declared arguments", calls[0])
+	}
+	if got := fixture.count(); got != 2 {
+		t.Fatalf("provider requests = %d, want 2 (mixed round, then answer)", got)
+	}
+	// The second request carries the tool result correlated with
+	// the call the fixture announced for the first request.
+	var secondReq wireRequest
+	if err := json.Unmarshal(fixture.body(1), &secondReq); err != nil {
+		t.Fatalf("second request body is not valid JSON: %v", err)
+	}
+	if got := secondReq.toolResultCallID(); got != "call_mixed_0" {
+		t.Errorf("second request tool result call ID = %q, want call_mixed_0", got)
+	}
+	if !secondReq.hasToolResultSinceLastUser("42") {
+		t.Errorf("second request has no tool result 42: %+v", secondReq.Messages)
+	}
+}
+
+// TestStreamingObservationCancelledThenWait proves ending
+// observation mid-flight does not cancel the Run: the fixture
+// holds the answer response open after its first delta, the host
+// ends observation while the Run is still active, and only then
+// is the response released — Wait still returns the terminal
+// result and the Run completes normally.
+func TestStreamingObservationCancelledThenWait(t *testing.T) {
+	fixture := newFixtureServer(t)
+	fixture.holdAnswer = true
+	defer fixture.releaseHold()
+	exec := &countingCalculator{}
+	kernel := newTestKernel(t, fixture, exec)
+	var out bytes.Buffer
+	endedWritten := make(chan struct{})
+	gw := &gateWriter{w: &out, needle: "observation ended:", gate: endedWritten}
+	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", gw)
+
+	// A cancellable parent is registered immediately: a failed
+	// gate below must not leave the host blocked on the held
+	// response or the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	var deltaOnce sync.Once
+	var captured event.Stream
 	host.obsHook = func(stream event.Stream, ev event.Event) {
+		captured = stream
 		if ev.Type == event.EventMessageDelta {
 			// End observation only, through the host's
 			// observation cancel: the Run lifetime context
@@ -535,11 +699,28 @@ func TestStreamingObservationCancelledThenWait(t *testing.T) {
 			deltaOnce.Do(func() { host.obsCancel() })
 		}
 	}
-	if err := host.run(context.Background()); err != nil {
-		t.Fatalf("run() = %v, want nil", err)
+	done := make(chan error, 1)
+	go func() { done <- host.run(ctx) }()
+	// Observation must end while the answer response is still
+	// held: the Run is active, not already finished.
+	waitFor(t, fixture.holding, "the fixture to hold the answer response")
+	waitFor(t, endedWritten, "the observation-ended line to be written")
+	if c := fixture.count(); c != 2 {
+		t.Fatalf("provider requests = %d, want 2 (tool call, then the held answer)", c)
+	}
+	// Only now is the rest of the answer released; Wait must
+	// still return the terminal result.
+	fixture.releaseHold()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run() = %v, want nil", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the Run to finish after the release")
 	}
 	got := out.String()
-	if !strings.Contains(got, "[live] message.delta \"12 + 30 = \"") {
+	if !strings.Contains(got, "[live] message.delta msg-4 \"12 + 30 = \"") {
 		t.Errorf("output = %q, want the first delta delivered before the cancellation", got)
 	}
 	if !strings.Contains(got, "observation ended: context canceled") {
@@ -559,18 +740,39 @@ func TestStreamingObservationCancelledThenWait(t *testing.T) {
 	if c := fixture.count(); c != 2 {
 		t.Errorf("provider requests = %d, want 2", c)
 	}
+	// The host detached explicitly when observation ended:
+	// cancelling the read alone does not detach, so the
+	// stream must report closed now, not stay usable.
+	if captured == nil {
+		t.Fatal("no event stream was captured by the hook")
+	}
+	if _, err := captured.Next(context.Background()); !errors.Is(err, event.ErrEventStreamClosed) {
+		t.Errorf("stream.Next() after run = %v, want event.ErrEventStreamClosed", err)
+	}
 }
 
 // TestStreamingObservationClosedThenWait proves explicitly
 // closing the event stream mid-flight does not cancel the Run:
-// the host reports the ended observation, then Wait still
-// returns the terminal result.
+// the fixture holds the answer response open after its first
+// delta, the host detaches while the Run is still active, and
+// only then is the response released — Wait still returns the
+// terminal result.
 func TestStreamingObservationClosedThenWait(t *testing.T) {
 	fixture := newFixtureServer(t)
+	fixture.holdAnswer = true
+	defer fixture.releaseHold()
 	exec := &countingCalculator{}
 	kernel := newTestKernel(t, fixture, exec)
 	var out bytes.Buffer
-	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", &out)
+	endedWritten := make(chan struct{})
+	gw := &gateWriter{w: &out, needle: "observation ended:", gate: endedWritten}
+	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", gw)
+
+	// A cancellable parent is registered immediately: a failed
+	// gate below must not leave the host blocked on the held
+	// response or the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	var deltaOnce sync.Once
 	host.obsHook = func(stream event.Stream, ev event.Event) {
@@ -580,11 +782,28 @@ func TestStreamingObservationClosedThenWait(t *testing.T) {
 			deltaOnce.Do(func() { _ = stream.Close() })
 		}
 	}
-	if err := host.run(context.Background()); err != nil {
-		t.Fatalf("run() = %v, want nil", err)
+	done := make(chan error, 1)
+	go func() { done <- host.run(ctx) }()
+	// Observation must end while the answer response is still
+	// held: the Run is active, not already finished.
+	waitFor(t, fixture.holding, "the fixture to hold the answer response")
+	waitFor(t, endedWritten, "the observation-ended line to be written")
+	if c := fixture.count(); c != 2 {
+		t.Fatalf("provider requests = %d, want 2 (tool call, then the held answer)", c)
+	}
+	// Only now is the rest of the answer released; Wait must
+	// still return the terminal result.
+	fixture.releaseHold()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run() = %v, want nil", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the Run to finish after the release")
 	}
 	got := out.String()
-	if !strings.Contains(got, "[live] message.delta \"12 + 30 = \"") {
+	if !strings.Contains(got, "[live] message.delta msg-4 \"12 + 30 = \"") {
 		t.Errorf("output = %q, want the first delta delivered before the close", got)
 	}
 	if !strings.Contains(got, "observation ended: event stream closed") {
@@ -605,14 +824,16 @@ func TestStreamingObservationClosedThenWait(t *testing.T) {
 }
 
 // TestStreamingOverflowDoesNotCancelRun proves an overflowing
-// event buffer detaches only the consumer: the host's observe
-// loop stalls on its first event while the fixture floods one
+// event buffer detaches only the consumer: the fixture floods one
 // round with 300 text deltas plus a tool call, far above the
-// 256-event buffer. By the time the second provider request
-// arrives, every round-one event has been emitted and the buffer
-// has overflowed, so releasing the loop must surface the
-// overflow — and Wait must still return the authoritative
-// terminal result.
+// 256-event buffer, but the flood only starts once the consumer
+// has entered its first-event hook, so the first event is read
+// before the buffer can overflow. The host's observe loop stalls
+// on that first event while the flood fills the buffer. By the
+// time the second provider request arrives, every round-one event
+// has been emitted and the buffer has overflowed, so releasing
+// the loop must surface the overflow — and Wait must still
+// return the authoritative terminal result.
 func TestStreamingOverflowDoesNotCancelRun(t *testing.T) {
 	fixture := newFixtureServer(t)
 	exec := &countingCalculator{}
@@ -620,10 +841,22 @@ func TestStreamingOverflowDoesNotCancelRun(t *testing.T) {
 	var out bytes.Buffer
 	host := newTestHost(t, kernel, "s1", "flood please", &out)
 
+	// Both gates get idempotent cleanup immediately: a failed
+	// gate below must not leave the host or the fixture handler
+	// blocked past the test.
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
+	t.Cleanup(fixture.openFloodGate)
 	var blockOnce sync.Once
 	host.obsHook = func(stream event.Stream, ev event.Event) {
-		blockOnce.Do(func() { <-release })
+		blockOnce.Do(func() {
+			// The consumer has entered its first-event hook:
+			// only now may the provider flood the queue.
+			fixture.openFloodGate()
+			<-release
+		})
 	}
 	done := make(chan error, 1)
 	go func() { done <- host.run(context.Background()) }()
@@ -632,7 +865,7 @@ func TestStreamingOverflowDoesNotCancelRun(t *testing.T) {
 	// consumer read exactly one event, so the 256-event buffer
 	// has overflowed before the release.
 	waitFor(t, fixture.second, "the second provider request to arrive")
-	close(release)
+	closeRelease()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -668,6 +901,68 @@ func TestStreamingOverflowDoesNotCancelRun(t *testing.T) {
 	}
 	if got := fixture.count(); got != 2 {
 		t.Errorf("provider requests = %d, want 2", got)
+	}
+}
+
+// TestStreamingWaitExpiryStopsHost proves the one-shot host's
+// bounded shutdown: when the final Wait expires, the host
+// returns the wait error instead of a fabricated answer, and
+// claims neither a terminal Run nor a later Wait. The fixture
+// holds the answer response open, so the wait expires while the
+// Run is still active; ending observation first is what lets
+// the host reach Wait at all.
+func TestStreamingWaitExpiryStopsHost(t *testing.T) {
+	fixture := newFixtureServer(t)
+	fixture.holdAnswer = true
+	defer fixture.releaseHold()
+	exec := &countingCalculator{}
+	kernel := newTestKernel(t, fixture, exec)
+	var out bytes.Buffer
+	endedWritten := make(chan struct{})
+	gw := &gateWriter{w: &out, needle: "observation ended:", gate: endedWritten}
+	host := newTestHost(t, kernel, "s1", "What is 12 + 30?", gw)
+	host.waitTimeout = time.Second
+
+	// A cancellable parent is registered immediately: a failed
+	// gate below must not leave the host blocked on the held
+	// response or the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var deltaOnce sync.Once
+	host.obsHook = func(stream event.Stream, ev event.Event) {
+		if ev.Type == event.EventMessageDelta {
+			deltaOnce.Do(func() { host.obsCancel() })
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- host.run(ctx) }()
+	// Observation must end while the answer response is still
+	// held: the Run is active when the wait starts.
+	waitFor(t, fixture.holding, "the fixture to hold the answer response")
+	waitFor(t, endedWritten, "the observation-ended line to be written")
+	if c := fixture.count(); c != 2 {
+		t.Fatalf("provider requests = %d, want 2 (tool call, then the held answer)", c)
+	}
+	// The Run is still active (the answer is held): only the
+	// wait expires, after one second.
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("run() = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the host to return on wait expiry")
+	}
+	got := out.String()
+	if !strings.Contains(got, "observation ended: context canceled") {
+		t.Errorf("output = %q, want the ended observation reported", got)
+	}
+	if strings.Contains(got, "final:") {
+		t.Errorf("output = %q, want no final answer on wait expiry", got)
+	}
+	if strings.Contains(got, "Run cancelled.") {
+		t.Errorf("output = %q, want no terminal claim (cancellation is cooperative, not terminal evidence)", got)
 	}
 }
 

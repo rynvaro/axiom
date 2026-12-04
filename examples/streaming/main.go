@@ -122,6 +122,12 @@ type streamHost struct {
 	// before observation starts; tests use it through obsHook
 	// to end observation mid-flight without touching the Run.
 	obsCancel context.CancelFunc
+	// waitTimeout bounds the host's final wait for the Run's
+	// terminal result. A zero value selects the default
+	// waitTimeout. main sets the default explicitly; tests set
+	// a short bound to prove the wait-expiry shutdown without
+	// waiting out the production bound.
+	waitTimeout time.Duration
 }
 
 // run starts one bounded Run for the configured prompt, consumes
@@ -137,7 +143,14 @@ type streamHost struct {
 //     Wait stays independently usable afterwards.
 //   - The wait context bounds the final Wait. Ending it interrupts
 //     the wait only; the Run continues, and a later Wait can still
-//     observe the terminal result.
+//     observe the terminal result. That is the public Wait
+//     contract. This host is one-shot: if its Wait returns an
+//     error, the host reports the error and exits; the deferred
+//     lifetime-context cancellation then asks the Run to stop,
+//     and no later Wait happens in this host. Cancellation is
+//     cooperative — a request, not evidence the Run reached a
+//     terminal state — so the host never claims the Run is known
+//     terminal or that it leaves it running.
 //
 // Observation ends when the terminal event is delivered (Next
 // returns io.EOF), when observation is cancelled, or when the
@@ -167,7 +180,21 @@ func (h *streamHost) run(ctx context.Context) error {
 		// and keep going to Wait.
 		fmt.Fprintf(h.out, "observation ended: %v\n", err)
 	}
-	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+	// Detach explicitly now that observation is over, whatever
+	// the outcome. Cancelling the observation context only
+	// cancels one Next read — queued events stay queued and
+	// the stream stays usable — so it does not detach this
+	// consumer. Close detaches it and discards buffered
+	// events; without it, events would keep accumulating in
+	// the bounded buffer while the host waits. Close is
+	// idempotent after EOF, close, or overflow, and never
+	// cancels or pauses the Run.
+	_ = handle.Events().Close()
+	timeout := h.waitTimeout
+	if timeout <= 0 {
+		timeout = waitTimeout
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, timeout)
 	defer cancelWait()
 	result, err := handle.Wait(waitCtx)
 	if err != nil {
@@ -184,7 +211,10 @@ func (h *streamHost) run(ctx context.Context) error {
 // nil on clean exhaustion (the terminal event was delivered) and
 // the Next error otherwise. Either way the Run is unaffected: a
 // cancelled read, an explicit close, or an overflow detaches only
-// this consumer.
+// this consumer. The caller closes the stream after observe
+// returns; cancelling the observation context alone does not
+// detach (it only cancels one Next read and leaves queued events
+// in place).
 func (h *streamHost) observe(ctx context.Context, stream event.Stream) error {
 	for {
 		ev, err := stream.Next(ctx)
@@ -205,30 +235,50 @@ func (h *streamHost) observe(ctx context.Context, stream event.Stream) error {
 // provisional fragments; lifecycle events print as one line each.
 // Tool arguments are never rendered: only the tool name (from the
 // committed message) and the call ID are shown.
+//
+// Every line carries the correlation IDs the event already has,
+// so provisional fragments can be matched to their committed
+// message and repeated calls told apart: MessageID on message
+// events (a delta shares the preassigned ID of its later
+// message.completed), StepID on model and tool lifecycle events,
+// and call IDs alongside tool names on the announcement. The same
+// wire CallID may legally recur in a later model invocation, so
+// the StepID is what distinguishes repeated calls.
 func (h *streamHost) printEvent(ev event.Event) {
 	switch ev.Type {
 	case event.EventMessageDelta:
-		fmt.Fprintf(h.out, "[live] message.delta %q\n", ev.Delta)
+		fmt.Fprintf(h.out, "[live] message.delta %s %q\n", ev.MessageID, ev.Delta)
 	case event.EventMessageCompleted:
 		if ev.Message == nil {
-			fmt.Fprintln(h.out, "[live] message.completed")
+			fmt.Fprintf(h.out, "[live] message.completed %s\n", ev.MessageID)
 			return
+		}
+		line := "[live] message.completed " + ev.MessageID
+		if ev.Message.Text != "" {
+			line += fmt.Sprintf(" %q", ev.Message.Text)
 		}
 		if len(ev.Message.ToolCalls) > 0 {
-			names := make([]string, len(ev.Message.ToolCalls))
+			calls := make([]string, len(ev.Message.ToolCalls))
 			for i, call := range ev.Message.ToolCalls {
-				names[i] = call.Name
+				calls[i] = call.Name + " " + call.ID
 			}
-			fmt.Fprintf(h.out, "[live] message.completed (tool call: %s)\n", strings.Join(names, ", "))
-			return
+			what := "tool call"
+			if len(calls) > 1 {
+				what = "tool calls"
+			}
+			line += fmt.Sprintf(" (%s: %s)", what, strings.Join(calls, ", "))
 		}
-		fmt.Fprintf(h.out, "[live] message.completed %q\n", ev.Message.Text)
+		fmt.Fprintln(h.out, line)
+	case event.EventModelStarted:
+		fmt.Fprintf(h.out, "[live] model.started %s\n", ev.StepID)
+	case event.EventModelCompleted:
+		fmt.Fprintf(h.out, "[live] model.completed %s\n", ev.StepID)
 	case event.EventToolStarted:
-		fmt.Fprintf(h.out, "[live] tool.started %s\n", ev.ToolCallID)
+		fmt.Fprintf(h.out, "[live] tool.started %s %s\n", ev.StepID, ev.ToolCallID)
 	case event.EventToolCompleted:
-		fmt.Fprintf(h.out, "[live] tool.completed %s\n", ev.ToolCallID)
+		fmt.Fprintf(h.out, "[live] tool.completed %s %s\n", ev.StepID, ev.ToolCallID)
 	case event.EventToolFailed:
-		fmt.Fprintf(h.out, "[live] tool.failed %s: %v\n", ev.ToolCallID, ev.Failure)
+		fmt.Fprintf(h.out, "[live] tool.failed %s %s: %v\n", ev.StepID, ev.ToolCallID, ev.Failure)
 	case event.EventRunCompleted:
 		fmt.Fprintln(h.out, "[live] run.completed")
 	case event.EventRunFailed:
@@ -305,11 +355,12 @@ func main() {
 		prompt = os.Args[1]
 	}
 	host := &streamHost{
-		kernel:    kernel,
-		agent:     agent,
-		sessionID: sessionID,
-		prompt:    prompt,
-		out:       os.Stdout,
+		kernel:      kernel,
+		agent:       agent,
+		sessionID:   sessionID,
+		prompt:      prompt,
+		out:         os.Stdout,
+		waitTimeout: waitTimeout,
 	}
 	fmt.Fprintln(os.Stdout, "Axiom streaming. One Run; live events are provisional, the final answer comes from Wait.")
 	if err := host.run(context.Background()); err != nil {
