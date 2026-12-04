@@ -29,9 +29,9 @@ const noticesWarning = "Warning: incomplete tool batch omitted; omitted tool cal
 
 // noticeRecordSkeleton is one JSON notice record with empty values.
 // Its length is the fixed structural overhead of a record: field
-// names, punctuation, quotes, and the longer boolean literal
-// (false); a true value is one byte shorter, so the skeleton is an
-// upper bound for the structure around the variable strings.
+// names, punctuation, quotes, and the boolean literal. The skeleton
+// carries false; a true value is one byte shorter, so the preflight
+// subtracts one for true and the overhead is exact for both values.
 const noticeRecordSkeleton = `{"session_id":"","run_id":"","status":"","code":"","message":"","after_message_id":"","incomplete_tool_batch":false}`
 
 // failureNoticeRecord is one retained failure notice as wire data.
@@ -219,8 +219,13 @@ func encodeNoticesAnnotation(req model.Request) (string, error) {
 		// budget before marshaling. Each field is checked
 		// individually first, so the int64 sum below cannot
 		// overflow: every addend is at most the remaining
-		// budget.
+		// budget. The skeleton carries false; a true literal
+		// is one byte shorter, so subtract one for an exact
+		// overhead instead of an upper bound.
 		raw := int64(len(noticeRecordSkeleton))
+		if rec.IncompleteToolBatch {
+			raw--
+		}
 		for _, f := range []string{rec.SessionID, rec.RunID, rec.Status, rec.Code, rec.Message, rec.AfterMessageID} {
 			if int64(len(f)) > remaining {
 				return "", ErrFailureNotices

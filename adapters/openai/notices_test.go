@@ -377,6 +377,74 @@ func TestNoticesAnnotationSizeBoundary(t *testing.T) {
 	if _, _, err := noticesAnnotation(req); !errors.Is(err, ErrFailureNotices) {
 		t.Fatalf("noticesAnnotation(1 MiB field) = %v, want %v", err, ErrFailureNotices)
 	}
+	// The same boundary with an incomplete batch: the record
+	// carries true (one byte shorter than false) and the warning
+	// line is present. The exact cap must still be accepted, and
+	// cap+1 rejected; using the false skeleton as the overhead
+	// for a true record would reject the exact cap.
+	trueReq := func(n int) model.Request {
+		req := noticesRequest()
+		req.FailureNotices[0].IncompleteToolBatch = true
+		req.FailureNotices[0].Failure.Message = strings.Repeat("a", n)
+		return req
+	}
+	trueBaseReq := noticesRequest()
+	trueBaseReq.FailureNotices[0].IncompleteToolBatch = true
+	trueBaseReq.FailureNotices[0].Failure.Message = ""
+	trueBase, _, err := noticesAnnotation(trueBaseReq)
+	if err != nil {
+		t.Fatalf("noticesAnnotation(true base) = %v, want nil", err)
+	}
+	if got := len(trueBase); got >= maxNoticesAnnotationBytes {
+		t.Fatalf("true base annotation = %d bytes, want it under the cap", got)
+	}
+	m := maxNoticesAnnotationBytes - len(trueBase)
+	annotation, _, err = noticesAnnotation(trueReq(m))
+	if err != nil {
+		t.Fatalf("noticesAnnotation(true exact cap) = %v, want nil", err)
+	}
+	if got := len(annotation); got != maxNoticesAnnotationBytes {
+		t.Fatalf("true annotation = %d bytes, want exactly the %d cap", got, maxNoticesAnnotationBytes)
+	}
+	if _, _, err := noticesAnnotation(trueReq(m + 1)); !errors.Is(err, ErrFailureNotices) {
+		t.Fatalf("noticesAnnotation(true cap+1) = %v, want %v", err, ErrFailureNotices)
+	}
+	// Multiple records, mixed true and false: the exact cap must
+	// be accepted and cap+1 rejected. The second notice has an
+	// empty anchor and a distinct prior RunID.
+	multi := noticesRequest()
+	multi.FailureNotices[0].IncompleteToolBatch = true
+	multi.FailureNotices[0].Failure.Message = ""
+	multi.FailureNotices = append(multi.FailureNotices, domain.RunFailureNotice{
+		Ref:            domain.RunRef{SessionID: "s1", RunID: "r1b"},
+		AfterMessageID: "",
+		Status:         domain.RunStatusCancelled,
+		Failure: &domain.RunError{
+			Code:    domain.ErrorModel,
+			Message: "",
+			Ref:     domain.RunRef{SessionID: "s1", RunID: "r1b"},
+		},
+	})
+	multiBase, _, err := noticesAnnotation(multi)
+	if err != nil {
+		t.Fatalf("noticesAnnotation(multi base) = %v, want nil", err)
+	}
+	if got := len(multiBase); got >= maxNoticesAnnotationBytes {
+		t.Fatalf("multi base annotation = %d bytes, want it under the cap", got)
+	}
+	k := maxNoticesAnnotationBytes - len(multiBase)
+	multi.FailureNotices[0].Failure.Message = strings.Repeat("a", k)
+	annotation, _, err = noticesAnnotation(multi)
+	if err != nil {
+		t.Fatalf("noticesAnnotation(multi exact cap) = %v, want nil", err)
+	}
+	if got := len(annotation); got != maxNoticesAnnotationBytes {
+		t.Fatalf("multi annotation = %d bytes, want exactly the %d cap", got, maxNoticesAnnotationBytes)
+	}
+	multi.FailureNotices[0].Failure.Message = strings.Repeat("a", k+1)
+	if _, _, err := noticesAnnotation(multi); !errors.Is(err, ErrFailureNotices) {
+		t.Fatalf("noticesAnnotation(multi cap+1) = %v, want %v", err, ErrFailureNotices)
+	}
 }
 
 func TestModelRendersFailureNotices(t *testing.T) {
