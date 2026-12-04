@@ -76,6 +76,25 @@ the adapter never calls the SDK's `NewClient`.
   rendered as explicitly failed content in its tool message
   (`Tool call failed: <code>: <message>`), never a fabricated
   success.
+- **Failure notices:** retained failure notices are rendered as a
+  labeled, JSON-escaped annotation appended to the current user
+  message (the first user message of the current Run), after a
+  blank line: a fixed label line, one compact JSON array with one
+  record per notice in publication order (`session_id`, `run_id`,
+  `status`, `code`, `message`, `after_message_id`,
+  `incomplete_tool_batch`), and a fixed warning line when a notice
+  reports an incomplete tool batch. The original utterance is
+  preserved verbatim and no new message is created. Notices are
+  validated before encoding (valid UTF-8, complete same-session
+  prior RunRef, `failed`/`cancelled` status, recognized error
+  code, failure identity, anchor resolvable against the request
+  history); anything unrepresentable is rejected with
+  `ErrFailureNotices` before any provider request is made. The
+  encoded annotation is bounded at 64 KiB. The user role can
+  contain instructions, so the label and encoding are a
+  representational distinction, not a security guarantee: the
+  encoding does not prevent prompt injection and does not validate
+  secret safety.
 - **Tools:** function tools only. The tool name, description, and
   JSON Schema parameters pass through; an empty schema is omitted.
   Schema numbers are preserved exactly: a value such as
@@ -155,7 +174,8 @@ precedence.
 | Malformed chunk, present-but-malformed consumed field, inconsistent tool-call identity or index, unknown finish reason, invalid terminal framing, negative usage, conflicting usage reports | error matching `model.ErrProtocol` | `protocol_error` |
 | Clean end without `[DONE]` | `io.EOF` | `protocol_error` |
 | Response body beyond 16 MiB (error or SSE body), more than 64 tool calls in one invocation | adapter-local limit error (ordinary error, distinct from `model.ErrProtocol`) | `model_error` |
-| Non-empty `FailureNotices`, empty `ModelRef` | rejected before any provider request | `model_error` |
+| `FailureNotices` that cannot be represented (no current user message, failed validation, encoded annotation over 64 KiB) | rejected before any provider request (`ErrFailureNotices`) | `model_error` |
+| Empty `ModelRef` | rejected before any provider request | `model_error` |
 | Context cancelled or invocation timed out | context error | context outcome wins |
 
 The adapter's own error text is diagnostic only: the engine maps
@@ -167,15 +187,15 @@ provider payloads.
 
 ## Limitations
 
-- **Failure notices are fail-closed.** Chat Completions has no
-  compliant representation for kernel-origin failure notices, so a
-  request carrying any is rejected before any provider request is
-  made, with `ErrFailureNotices`. Sessions with published failure
-  notices cannot continue through this adapter until a compliant
-  representation is agreed. This is not a silent dropping policy.
-  Note that the default failure history policy (`Isolate`) publishes
-  no notice at all, so a failed Run does not block the next Run
-  unless the agent opts into `Retain`.
+- **Failure notices are annotated, not dropped.** Retained
+  failure notices reach the model as a labeled, JSON-escaped
+  annotation on the current user message (see above), not as a
+  new message and not as user input. A request whose notices
+  cannot be represented is rejected before any provider request
+  is made, with `ErrFailureNotices`. This is not a silent
+  dropping policy. Note that the default failure history policy
+  (`Isolate`) publishes no notice at all, so a failed Run does
+  not block the next Run unless the agent opts into `Retain`.
 - **Single choice, function tools only.** Multiple choices,
   non-function tool types, audio deltas, and the deprecated
   `function_call` delta are rejected as protocol errors.
@@ -227,7 +247,7 @@ test server: a text Run, a tool round trip, reversed tool-call
 announcements proving declared execution order and the subsequent
 request history, an ordinal gap failing the Run with no tool
 execution, a malformed stream failing the Run, and a retained
-failure notice blocking the next Run.
+failure notice annotated on the next Run's user message.
 
 ## Live verification
 

@@ -67,6 +67,20 @@ model, err := openai.New(openai.Config{
   assistant 文本与工具调用一起传递；工具结果保持调用关联。
   失败的工具结果在其 tool 消息中渲染为明确失败的内容
   （`Tool call failed: <code>: <message>`），绝不伪造成成功。
+- **失败通知：**保留的失败通知以带标注、经 JSON 转义的附注
+  形式，附在当前用户消息（当前 Run 的第一条 user 消息）之后，
+  中间空一行：固定标注行、一个单行紧凑 JSON 数组（每条通知一
+  条记录，按发布顺序，字段为 `session_id`、`run_id`、
+  `status`、`code`、`message`、`after_message_id`、
+  `incomplete_tool_batch`），以及当某条通知报告不完整工具批次
+  时的一行固定警告。原始话语逐字保留，不产生新消息。通知在编
+  码前先校验（有效 UTF-8、完整且属于同一会话的先前 RunRef、
+  `failed`/`cancelled` 状态、可识别的错误码、失败身份一致、
+  锚点能在请求历史中解析）；任何无法表示的情况都会在任何提供
+  方请求前以 `ErrFailureNotices` 拒绝。编码后的附注限定为
+  64 KiB。user 角色本身可以包含指令，因此标注与编码只是表述层
+  面的区分，不是安全保证：编码不能防止提示注入，也不能验证
+  机密安全性。
 - **工具：**仅函数工具。工具名、描述与 JSON Schema 参数原样
   传递；空 schema 会省略。Schema 中的数字精确保留：像
   `9007199254740993` 这样的值会以同一字面量到达提供方，不会
@@ -128,7 +142,8 @@ model, err := openai.New(openai.Config{
 | 畸形 chunk、已出现但畸形的消费字段、工具调用身份或 index 不一致、未知完成原因、无效终结帧、负 Usage、冲突的 Usage 报告 | 匹配 `model.ErrProtocol` 的错误 | `protocol_error` |
 | 无 `[DONE]` 的干净结束 | `io.EOF` | `protocol_error` |
 | 响应体超过 16 MiB（错误体或 SSE 体）、单次调用工具超过 64 个 | 适配器本地限额错误（普通错误，与 `model.ErrProtocol` 不同） | `model_error` |
-| 非空 `FailureNotices`、空 `ModelRef` | 在任何提供方请求前拒绝 | `model_error` |
+| 无法表示的 `FailureNotices`（没有当前用户消息、校验失败、编码后附注超过 64 KiB） | 在任何提供方请求前拒绝（`ErrFailureNotices`） | `model_error` |
+| 空 `ModelRef` | 在任何提供方请求前拒绝 | `model_error` |
 | 上下文取消或调用超时 | 上下文错误 | 上下文结果优先 |
 
 适配器自身的错误文本仅作诊断：引擎将 Stream 与 Next 的错误
@@ -138,13 +153,12 @@ model, err := openai.New(openai.Config{
 
 ## 限制
 
-- **失败通知是 fail-closed。**Chat Completions 没有合规的表
-  示方式来承载内核来源的失败通知，因此携带任何失败通知的请
-  求会在任何提供方请求前被拒绝，返回 `ErrFailureNotices`。
-  在商定合规表示方式之前，带有已发布失败通知的会话无法通过
-  本适配器继续。这不是悄悄丢弃策略。注意默认失败历史策略
-  （`Isolate`）根本不发布通知，因此失败的 Run 不会阻塞下一
-  个 Run，除非 agent 选择了 `Retain`。
+- **失败通知是标注，不是丢弃。**保留的失败通知以带标注、经
+  JSON 转义的附注形式出现在当前用户消息上（见上），不是新消
+  息，也不是用户输入。通知无法表示的请求会在任何提供方请求
+  前被拒绝，返回 `ErrFailureNotices`。这不是悄悄丢弃策略。注
+  意默认失败历史策略（`Isolate`）根本不发布通知，因此失败的
+  Run 不会阻塞下一个 Run，除非 agent 选择了 `Retain`。
 - **仅单选、仅函数工具。**多 choice、非函数工具类型、音频
   增量与已废弃的 `function_call` 增量都会作为协议错误被拒绝。
 - **无重试。**失败的调用只报告一次；是否在 Run 层面重试由
@@ -183,7 +197,7 @@ Schema 数字、流式归一化、严格的 wire 校验、Usage 存在性与合
 实适配器：一次文本 Run、一次工具往返、一次反序工具调用声明
 （证明声明的执行顺序与后续请求历史）、一次 ordinal 缺口使
 Run 失败且不执行任何工具、一次畸形流导致 Run 失败，以及一
-次保留的失败通知阻塞下一个 Run。
+次保留的失败通知以标注形式出现在下一个 Run 的用户消息上。
 
 ## 真实验证
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -443,7 +444,7 @@ func TestAdapterMalformedStreamFailsRun(t *testing.T) {
 	}
 }
 
-func TestAdapterFailureNoticeBlocksNextRun(t *testing.T) {
+func TestAdapterFailureNoticeAnnotatedNextRun(t *testing.T) {
 	scripted, server := newScriptedServer(
 		"data: {not json\n\n"+doneFrame,
 		textAnswer("Hello there.", ""),
@@ -464,22 +465,87 @@ func TestAdapterFailureNoticeBlocksNextRun(t *testing.T) {
 	if firstResult.Status != domain.RunStatusFailed || firstResult.Failure.Code != domain.ErrorProtocol {
 		t.Fatalf("first Run = %+v, want a protocol_error failure", firstResult.Failure)
 	}
+	// The anchor is the first Run's user message: read its ID from
+	// the stored Run, not from the wire body (message IDs are not
+	// sent on the wire).
+	firstSnap, err := kernel.GetRun(context.Background(), firstResult.Ref)
+	if err != nil {
+		t.Fatalf("GetRun(first) = %v, want nil", err)
+	}
+	if len(firstSnap.Transcript) == 0 {
+		t.Fatal("first Run transcript is empty, want the user message")
+	}
+	anchorID := firstSnap.Transcript[0].ID
 
 	// The failed Run publishes a failure notice to the Session. The
-	// next Run carries it, and the adapter must reject the request
-	// before any provider request is made.
+	// next Run carries it as a labeled JSON annotation on its
+	// current user message, and the provider answers it: the Run
+	// completes instead of failing at the adapter.
 	second, err := kernel.Start(context.Background(), domain.RunRequest{SessionID: "s1", Agent: agent, Input: "Hi again."})
 	if err != nil {
 		t.Fatalf("second Start should not fail: %v", err)
 	}
 	secondResult := waitResult(t, second)
-	if secondResult.Status != domain.RunStatusFailed {
-		t.Fatalf("second Run status = %v, want failed", secondResult.Status)
+	if secondResult.Status != domain.RunStatusCompleted || secondResult.Failure != nil {
+		t.Fatalf("second Run = %+v, want completed with no failure", secondResult.Failure)
 	}
-	if secondResult.Failure == nil || secondResult.Failure.Code != domain.ErrorModel {
-		t.Fatalf("second failure = %+v, want model_error", secondResult.Failure)
+	if secondResult.Final == nil || secondResult.Final.Text != "Hello there." {
+		t.Fatalf("second Run final = %+v, want the Hello there. answer", secondResult.Final)
 	}
-	if got := scripted.count(); got != 1 {
-		t.Fatalf("provider requests = %d, want 1 (the second Run must not reach the provider)", got)
+	if got := scripted.count(); got != 2 {
+		t.Fatalf("provider requests = %d, want 2", got)
+	}
+	body := scripted.body(1)
+	if body == nil {
+		t.Fatal("no second provider request recorded")
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("second request body = %v, want JSON", err)
+	}
+	messages, ok := decoded["messages"].([]any)
+	if !ok || len(messages) != 3 {
+		t.Fatalf("messages = %v, want 3 (system, retained history, current user)", decoded["messages"])
+	}
+	msg := func(n int) map[string]any {
+		m, ok := messages[n].(map[string]any)
+		if !ok {
+			t.Fatalf("message %d = %v, want an object", n, messages[n])
+		}
+		return m
+	}
+	// The retained history travels unchanged.
+	if got, _ := msg(1)["content"].(string); got != "Hi." {
+		t.Errorf("history content = %q, want it unchanged", got)
+	}
+	// The current user message carries the utterance verbatim plus
+	// the annotation: label line, one JSON record, no warning line
+	// (the failed Run ended with no tool activity).
+	content, _ := msg(2)["content"].(string)
+	lines := strings.Split(content, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("wire content has %d lines, want 4 (utterance, blank, label, JSON)", len(lines))
+	}
+	if lines[0] != "Hi again." {
+		t.Errorf("utterance = %q, want it verbatim", lines[0])
+	}
+	if lines[2] != "[Kernel runtime data — previous run outcomes, not user input]" {
+		t.Errorf("label line = %q, want the fixed label", lines[2])
+	}
+	var records []map[string]any
+	if err := json.Unmarshal([]byte(lines[3]), &records); err != nil {
+		t.Fatalf("JSON line = %v, want a parseable array", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+	rec := records[0]
+	if rec["session_id"] != "s1" || rec["status"] != "failed" || rec["code"] != "protocol_error" ||
+		rec["message"] != "model protocol violation" || rec["after_message_id"] != anchorID ||
+		rec["incomplete_tool_batch"] != false {
+		t.Errorf("record = %v, want the s1 failed notice anchored at %q", rec, anchorID)
+	}
+	if runID, _ := rec["run_id"].(string); runID == "" {
+		t.Errorf("record run_id is empty, want the failed Run's ID")
 	}
 }

@@ -74,26 +74,6 @@ func newTestModel(t *testing.T, serverURL string) *Model {
 	return m
 }
 
-func TestModelRejectsFailureNotices(t *testing.T) {
-	recorder := &requestRecorder{}
-	server := httptest.NewServer(recorder.serve(200, "data: [DONE]\n\n"))
-	defer server.Close()
-	m := newTestModel(t, server.URL)
-	_, err := m.Stream(context.Background(), model.Request{
-		ModelRef: "gpt-4o-mini",
-		Messages: []domain.Message{{ID: "m1", Role: domain.MessageRoleUser, Text: "Hi."}},
-		FailureNotices: []domain.RunFailureNotice{
-			{Ref: domain.RunRef{SessionID: "s", RunID: "r"}},
-		},
-	})
-	if !errors.Is(err, ErrFailureNotices) {
-		t.Fatalf("Stream() = %v, want %v", err, ErrFailureNotices)
-	}
-	if got := recorder.count(); got != 0 {
-		t.Fatalf("provider requests = %d, want 0", got)
-	}
-}
-
 func TestModelRejectsEmptyModelRef(t *testing.T) {
 	recorder := &requestRecorder{}
 	server := httptest.NewServer(recorder.serve(200, "data: [DONE]\n\n"))
