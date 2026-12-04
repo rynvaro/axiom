@@ -2,7 +2,7 @@
 
 [Issue #47](https://github.com/rynvaro/axiom/issues/47)
 
-**Status: Proposed.** Awaiting maintainer review in #47. This proposal adds one explicit mechanism for an executor to report a safe, model-visible tool failure. It does not implement it; the scoped implementation follows acceptance.
+**Status: Implemented.** Accepted by the maintainer in [Issue #47](https://github.com/rynvaro/axiom/issues/47#issuecomment-7416306775). Implemented in [Issue #50](https://github.com/rynvaro/axiom/issues/50) as specified below; the implementation follows the accepted contract in sections 3–5, with no additional public mechanism.
 
 ## 1. Context and decision criteria
 
@@ -98,7 +98,7 @@ The proposed type reuses the existing error return, existing `domain.ErrorTool` 
 
 ## 5. Implementation scope (only after acceptance)
 
-The scoped implementation will be tracked in a new issue filed after this Proposal is accepted. The accepted scope is confined to: the `tool.PublicError` declaration and GoDoc, the `mapExecutorError` recognition and validation, deterministic public integration and security tests, and the `tool/doc.go` plus bilingual specification synchronization described in section 3.3.
+The scoped implementation is tracked in #50. The accepted scope is confined to: the `tool.PublicError` declaration and GoDoc, the `mapExecutorError` recognition and validation, deterministic public integration and security tests, and the `tool/doc.go` plus bilingual specification synchronization described in section 3.3.
 
 Proposed verification cases:
 
@@ -113,7 +113,7 @@ Review the code and its docs together before merge. The English and Simplified C
 
 ## 6. Decision and exclusions
 
-Acceptance is pending maintainer review in [Issue #47](https://github.com/rynvaro/axiom/issues/47). The maintainer approved the Proposal stage in [Issue #47](https://github.com/rynvaro/axiom/issues/47#issuecomment-7415804785), including the 4096-byte cap as a proposed design choice and the precedence in section 3.2; the Proposal stage is not implementation authorization.
+Accepted by the maintainer in [Issue #47](https://github.com/rynvaro/axiom/issues/47#issuecomment-7416306775): the public error type, validation, precedence, first-match behavior, ownership, visibility and compatibility are approved. The proposal's acceptance is recorded here; its document status is reconciled to Implemented in the implementation PR. Implemented in [Issue #50](https://github.com/rynvaro/axiom/issues/50) following the accepted contract in sections 3–5.
 
 Non-goals: broader error taxonomy or diagnostic passthrough, new usage reporting, changes to public method signatures or Run state, retry/recovery, context hooks, provider transport implementation, adapter rendering changes, release, or CI.
 
