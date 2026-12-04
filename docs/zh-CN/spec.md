@@ -45,11 +45,14 @@ store.Store.BeginRun(context, initialRun) -> Session and Run snapshots
 store.Store.CommitRun(context, store.Commit) -> Run snapshot
 store.Store.LoadSession(id), store.Store.LoadRun(RunRef)
 store.Store.AbortRun(context, RunRef)
+store.SessionDeleter.DeleteSession(context, id) -> optional removal of one idle Session aggregate
 ```
 
 非流式 Provider 把完整文本和工具调用作为事件发出，再发完成事件，但不能声称是 token 流式。内核必须汇集完整标准响应。宿主注入模型、注册表、存储。第一版内存实现应原子更新相关状态和消息；持久化事务暂缓。
 
 BeginRun 是一次原子操作：Session 不存在则创建，校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，记录 Created 状态的 Run（含用户消息），按 RunID 独占 Session，返回带 Run 修订号的快照。出错时无部分修改。初始快照必须是 Created 状态的 Run，带有效 Run Ref、Config AgentID、已知的失败历史策略、正数的 MaxSteps 与 Timeout、非负的 InvocationTimeout、无 Steps、无终态 Failure，记录以用户消息开头。Store 在保留初始快照前会深拷贝，绝不改调用方的输入；调用方调完可复用原来的。CommitRun 检查身份、活跃独占权、期望的 Run 修订号、提交的 RunConfig 与入场时冻结的是否一致，以及提交的记录是否保留了入场时的初始记录前缀；在保留前深拷贝传入的完整下一快照并递增 Run 修订号，终态提交同时原子释放独占权。终态发布在同一事务内完成：Completed 时把整段已验证记录追加到 Session 历史，失败或取消时按冻结的失败历史策略执行。出错时无部分提交。Run 修订号每次提交变化；Session 没有修订号。AbortRun 幂等且校验归属：只释放该 Run 的独占权，绝不发布历史，不删除已有证据。存储实现必须返回快照的深拷贝，并在保留输入快照前深拷贝，绝不改调用方的输入。
+
+DeleteSession（可选的 store.SessionDeleter 能力，提案 0005）原子删除一个空闲 Session 聚合：其 Session 记录、历史、失败通知与全部 Run 记录。不逐个改动已存快照。Session 不存在，或等待期间条目已被删除，都是幂等成功。空 ID 为 invalid_input。存在活跃独占权时（含异常清理失败后仍被占用的情况）报告 session_busy 且不做任何修改；删除不是强制中止、独占权修复或恢复机制。操作线性化前观察到的取消报告上下文错误且不修改。已选中条目的陈旧操作报告 not_found，绝不对分离状态操作或静默重定向到替代条目；BeginRun 对初始不存在的 ID 保留隐式创建规则。删除后，已返回的不可变快照与活跃终态 handle 仍可使用；之后再查 Store 报告 not_found，除非该 ID 此后被重建。SessionID 代表一次会话生命周期的身份，不是可复用的用户 ID 或槽位：重用已删除的 ID 仅在宿主侧对旧生命周期的未完成请求做了静默与隔离的前提下有效，因为重建后首次出现且完全相同的引用无法区分。Store 防止针对分离条目的操作与对已选中旧条目的静默重定向，但不承诺无条件的跨代安全。
 
 ## 3. 状态与阶段
 
@@ -165,6 +168,9 @@ Run 内序号从 1 开始严格递增。临时的 message.delta 与随后的 mes
 - 系统指令按每次模型请求合成，绝不存入记录或历史。
 - 终态提交失败时，活跃 handle 以 Failed 与存储错误返回且无权威最终输出；GetRun 返回上一次成功存储的非终态快照，并用新的有界清理上下文尝试 AbortRun。清理失败时 Session 保持不可用，直到宿主介入。
 - BeginRun 是原子的：校验 AgentID 绑定，拒绝占用中的 Session 或同一 Session 内重复的 RunID，出错时无部分修改。
+- 可选的会话删除原子删除一个空闲聚合；Session 不存在或已被删除是幂等成功，空 ID 为 invalid_input，存在活跃独占权时（含清理失败后卡住的情况）报告 session_busy 且不修改。
+- 已选中条目的陈旧操作报告 not_found，不做分离写入、分离读取或静默重定向；BeginRun 对初始不存在的 ID 保留隐式创建，重建后首次出现的相同引用指向新的生命周期。
+- 已返回的不可变快照与活跃终态 handle 在删除后仍可使用；即使持久化状态在终态提交与解析之间被删除，Wait 仍从独立的活跃快照解析。
 - 事件载荷按必需/可选表执行；序号从 1 开始，临时与最终消息事件共用一个 MessageID，model.completed 在 message.completed 之前。
 - 非流式 Provider 把完整文本与工具调用作为事件发出，再发完成事件；Wait 的上下文只取消等待本身，Wait 可多次调用。
 - 同一条助手消息内重复的 ToolCall ID 被拒绝。

@@ -99,3 +99,32 @@ type Store interface {
 	// writers.
 	AbortRun(ctx context.Context, ref domain.RunRef) error
 }
+
+// SessionDeleter is an optional capability a Store may implement in
+// addition to the required Store interface: atomically remove one idle
+// Session aggregate (its Session record, history, failure notices and
+// all Run records). It is deliberately not part of Store, so existing
+// custom Stores keep working without it; a host discovers support
+// with a type assertion and decides retention, authorization and
+// deletion timing itself. There is no Kernel method, scheduler,
+// automatic eviction or TTL.
+//
+// DeleteSession removes the aggregate only while the Session is idle:
+// a nonempty active reservation, including one left held by a failed
+// exceptional cleanup, reports session_busy and mutates nothing. A
+// missing Session, or an entry already removed while waiting, is
+// idempotent success (nil). A stale operation that already selected
+// an entry never acts on detached state or retargets a replacement.
+// Previously returned immutable snapshots and live terminal handles
+// remain usable after deletion; later Store lookups report not_found
+// unless the ID has since been recreated. A SessionID names one
+// conversation lifetime: reusing a deleted ID is valid only with
+// host-side quiescence and fencing of outstanding requests for the
+// old lifetime, because identical references first presented after
+// recreation cannot be distinguished. See Proposal 0005 and the
+// execution specification for the full contract.
+type SessionDeleter interface {
+	// DeleteSession atomically removes one idle Session aggregate.
+	// See SessionDeleter for the outcome table and identity rules.
+	DeleteSession(ctx context.Context, sessionID string) error
+}

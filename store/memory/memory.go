@@ -14,14 +14,23 @@
 // through a snapshot it holds, and a later write can never change a
 // snapshot already handed out.
 //
-// Unbounded retention is explicit: the Store keeps every admitted Run
-// and every published message for the lifetime of the process. There
-// is no eviction.
+// Retention is unbounded by default: the Store keeps every admitted
+// Run and every published message until the host removes it. There is
+// no automatic eviction. A host may delete one idle Session aggregate
+// at a time through the optional store.SessionDeleter capability; see
+// DeleteSession. Deletion removes the Store's retained references, not
+// snapshots or live handles already handed out, and it is not a
+// recovery mechanism for a Session whose reservation is stuck after a
+// failed cleanup. A SessionID names one conversation lifetime:
+// reusing a deleted ID requires host-side quiescence and fencing of
+// outstanding requests for the old lifetime; see the execution
+// specification.
 package memory
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,15 +49,19 @@ func New() store.Store {
 // Concurrency: the index lock (mu) protects the sessions map only. An
 // operation resolves its Session entry under mu, releases mu, and then
 // takes that entry's lock; it never holds mu while waiting for an entry
-// lock. Entry locks are FIFO and their acquisition honors ctx, so a
+// lock. After acquiring the entry lock it briefly retakes mu to
+// confirm the map still points to exactly that entry (see
+// lockCurrentEntry): an entry removed while the operation waited is
+// reported not_found, never used detached or silently retargeted.
+// Entry locks are FIFO and their acquisition honors ctx, so a
 // cancelled caller waiting for a busy Session returns promptly without
 // mutating anything. All state changes for one Session happen under
 // that Session's lock, which is the linearization point of each
-// operation: BeginRun admits, CommitRun applies, and AbortRun releases,
-// each atomically. Copying, validation, and terminal-publication
-// preparation happen outside the entry lock where safe; cancellation,
-// identity, reservation, and revision are rechecked at the mutation
-// boundary, after the lock is acquired.
+// operation: BeginRun admits, CommitRun applies, AbortRun releases,
+// and DeleteSession removes, each atomically. Copying, validation, and
+// terminal-publication preparation happen outside the entry lock where
+// safe; cancellation, identity, reservation, and revision are
+// rechecked at the mutation boundary, after the lock is acquired.
 type Store struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry
@@ -58,10 +71,11 @@ type Store struct {
 // its stored Runs by RunID, and its lock. A stored snapshot is never
 // mutated in place; BeginRun, CommitRun, and AbortRun replace the
 // session field with a new snapshot value, and replace the Run value
-// in runs on commit. Entry references stay valid for the lifetime of
-// the Store: there is no deletion or eviction, and an entry reaches the
-// index only after its first Run is admitted, so a published entry
-// always holds a Run.
+// in runs on commit. An entry reaches the index only after its first
+// Run is admitted, so a published entry always holds a Run. An entry
+// may later be removed from the index by DeleteSession; a reference
+// selected before removal must pass the lockCurrentEntry identity
+// check before it is used, and is never used detached afterwards.
 type sessionEntry struct {
 	id      string
 	lock    *seqLock
@@ -119,6 +133,44 @@ func (l *seqLock) waiters() int32 { return l.waiting.Load() }
 // exactly at the publication boundary; it is nil in production.
 var beginRunPrePublishHook func()
 
+// deleteSessionPreRemoveHook runs, when set, in DeleteSession after
+// the index lock is acquired and before the cancellation recheck and
+// removal. It exists only for tests that must cancel exactly at the
+// removal boundary; it is nil in production. The hook runs while the
+// index lock is held, so it must not call back into the Store.
+var deleteSessionPreRemoveHook func()
+
+// lockCurrentEntry acquires a selected entry's lock and confirms the
+// entry is still current: the sessions map must still point to
+// exactly that entry. It is the one shared protocol for every
+// existing-entry operation (BeginRun, CommitRun, LoadRun, LoadSession,
+// AbortRun, DeleteSession). On success the caller owns entry.lock; on
+// error it owns no lock. A stale entry reports not_found; a cancelled
+// wait reports the context error. The lock order is entry lock, then
+// a brief index lock for the identity check; the index lock is never
+// held while waiting for an entry lock.
+func (s *Store) lockCurrentEntry(ctx context.Context, entry *sessionEntry) error {
+	if err := entry.lock.lock(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	current := s.sessions[entry.id] == entry
+	err := ctx.Err()
+	s.mu.Unlock()
+	if err != nil {
+		entry.lock.unlock()
+		return err
+	}
+	if !current {
+		entry.lock.unlock()
+		return &domain.RunError{
+			Code:    domain.ErrorNotFound,
+			Message: "store: Session not found",
+		}
+	}
+	return nil
+}
+
 // BeginRun reserves a Session for a new Run and records the initial
 // Run snapshot. It creates the Session if absent, verifies the AgentID
 // binding, rejects an occupied Session with session_busy and a
@@ -134,6 +186,9 @@ var beginRunPrePublishHook func()
 // admission leaves no empty Session behind: a new entry is prepared
 // privately and published into the index only after its first Run is
 // admitted, so an entry that reaches the index always holds a Run.
+// If the selected entry was removed while waiting for its lock,
+// BeginRun reports not_found and does not silently create or retarget
+// a replacement.
 func (s *Store) BeginRun(ctx context.Context, initial domain.RunSnapshot) (domain.SessionSnapshot, domain.RunSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
@@ -147,11 +202,7 @@ func (s *Store) BeginRun(ctx context.Context, initial domain.RunSnapshot) (domai
 	for {
 		entry := s.getEntry(initial.Ref.SessionID)
 		if entry != nil {
-			if err := entry.lock.lock(ctx); err != nil {
-				return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
-			}
-			if err := ctx.Err(); err != nil {
-				entry.lock.unlock()
+			if err := s.lockCurrentEntry(ctx, entry); err != nil {
 				return domain.SessionSnapshot{}, domain.RunSnapshot{}, err
 			}
 			session, run, err := s.admit(entry, initial)
@@ -276,7 +327,9 @@ func (s *Store) admit(entry *sessionEntry, initial domain.RunSnapshot) (domain.S
 // the Session; a preparation error is reported only after the state
 // checks, so a stale revision or other state error takes precedence.
 // No partial commits on error. The Store does not validate the
-// engine's lifecycle transitions; that is the engine's job.
+// engine's lifecycle transitions; that is the engine's job. If the
+// selected entry was removed while waiting for its lock, CommitRun
+// reports not_found and commits nothing.
 func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RunSnapshot{}, err
@@ -304,13 +357,10 @@ func (s *Store) CommitRun(ctx context.Context, change store.Commit) (domain.RunS
 	if next.Status.IsTerminal() {
 		published, notice, prepErr = store.TerminalHistory(next)
 	}
-	if err := entry.lock.lock(ctx); err != nil {
+	if err := s.lockCurrentEntry(ctx, entry); err != nil {
 		return domain.RunSnapshot{}, err
 	}
 	defer entry.lock.unlock()
-	if err := ctx.Err(); err != nil {
-		return domain.RunSnapshot{}, err
-	}
 	return s.commit(entry, change.ExpectedRunRevision, next, published, notice, prepErr)
 }
 
@@ -451,7 +501,9 @@ func appendNotice(notices []domain.RunFailureNotice, notice domain.RunFailureNot
 	return next
 }
 
-// LoadRun returns a copy of the stored snapshot of a Run.
+// LoadRun returns a copy of the stored snapshot of a Run. If the
+// selected entry was removed while waiting for its lock, LoadRun
+// reports not_found and returns no snapshot.
 func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RunSnapshot{}, err
@@ -463,14 +515,7 @@ func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnaps
 	if entry == nil {
 		return domain.RunSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
 	}
-	if err := entry.lock.lock(ctx); err != nil {
-		return domain.RunSnapshot{}, err
-	}
-	// Recheck cancellation after acquiring the lock: the lock
-	// acquisition can win the select even when ctx.Done() is ready,
-	// so a cancelled read must not return a snapshot.
-	if err := ctx.Err(); err != nil {
-		entry.lock.unlock()
+	if err := s.lockCurrentEntry(ctx, entry); err != nil {
 		return domain.RunSnapshot{}, err
 	}
 	stored, exists := entry.runs[ref.RunID]
@@ -483,7 +528,9 @@ func (s *Store) LoadRun(ctx context.Context, ref domain.RunRef) (domain.RunSnaps
 	return stored.snapshot.Clone(), nil
 }
 
-// LoadSession returns a copy of the stored snapshot of a Session.
+// LoadSession returns a copy of the stored snapshot of a Session. If
+// the selected entry was removed while waiting for its lock,
+// LoadSession reports not_found and returns no snapshot.
 func (s *Store) LoadSession(ctx context.Context, sessionID string) (domain.SessionSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.SessionSnapshot{}, err
@@ -495,14 +542,7 @@ func (s *Store) LoadSession(ctx context.Context, sessionID string) (domain.Sessi
 	if entry == nil {
 		return domain.SessionSnapshot{}, &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
 	}
-	if err := entry.lock.lock(ctx); err != nil {
-		return domain.SessionSnapshot{}, err
-	}
-	// Recheck cancellation after acquiring the lock: the lock
-	// acquisition can win the select even when ctx.Done() is ready,
-	// so a cancelled read must not return a snapshot.
-	if err := ctx.Err(); err != nil {
-		entry.lock.unlock()
+	if err := s.lockCurrentEntry(ctx, entry); err != nil {
 		return domain.SessionSnapshot{}, err
 	}
 	stored := entry.session
@@ -519,7 +559,9 @@ func (s *Store) LoadSession(ctx context.Context, sessionID string) (domain.Sessi
 // succeeds with no effect. It is owner-checked: if the Session
 // reservation belongs to another Run, it fails with a storage error.
 // It never publishes history and does not delete recorded evidence:
-// the Run keeps its last committed state.
+// the Run keeps its last committed state. If the selected entry was
+// removed while waiting for its lock, AbortRun reports not_found and
+// releases nothing.
 func (s *Store) AbortRun(ctx context.Context, ref domain.RunRef) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -531,13 +573,10 @@ func (s *Store) AbortRun(ctx context.Context, ref domain.RunRef) error {
 	if entry == nil {
 		return &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Session not found"}
 	}
-	if err := entry.lock.lock(ctx); err != nil {
+	if err := s.lockCurrentEntry(ctx, entry); err != nil {
 		return err
 	}
 	defer entry.lock.unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if _, exists := entry.runs[ref.RunID]; !exists {
 		return &domain.RunError{Code: domain.ErrorNotFound, Message: "store: Run not found"}
 	}
@@ -549,6 +588,71 @@ func (s *Store) AbortRun(ctx context.Context, ref domain.RunRef) error {
 		session.ActiveRunID = ""
 		entry.session = session
 	}
+	return nil
+}
+
+// DeleteSession atomically removes one idle Session aggregate: its
+// Session record, history, failure notices and all Run records. It
+// does not individually mutate stored snapshots; the detached entry
+// becomes collectible when outstanding references are released. A
+// missing Session, or an entry already removed while waiting, is
+// idempotent success (nil) and never deletes a replacement. An empty
+// ID is invalid_input. A nonempty active reservation, including one
+// left held by a failed exceptional cleanup, reports session_busy and
+// mutates nothing. Cancellation observed before the operation
+// linearizes reports the context error without mutation; cancellation
+// after a successful removal cannot roll it back. Previously returned
+// immutable snapshots and live terminal handles remain usable; later
+// Store lookups report not_found unless the ID has since been
+// recreated.
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sessionID == "" {
+		return &domain.RunError{Code: domain.ErrorInvalidInput, Message: "store: DeleteSession requires a Session ID"}
+	}
+	entry := s.getEntry(sessionID)
+	if entry == nil {
+		// Absent at initial lookup: idempotent, but check context
+		// before reporting success for an absence observed while
+		// cancelled.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := s.lockCurrentEntry(ctx, entry); err != nil {
+		// Only the stale-entry outcome is idempotent here: the
+		// entry was already removed. Cancellation and other errors
+		// propagate.
+		var runErr *domain.RunError
+		if errors.As(err, &runErr) && runErr.Code == domain.ErrorNotFound {
+			return nil
+		}
+		return err
+	}
+	defer entry.lock.unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if entry.session.ActiveRunID != "" {
+		return &domain.RunError{Code: domain.ErrorSessionBusy, Message: "store: Session has an active Run"}
+	}
+	s.mu.Lock()
+	// Recheck cancellation immediately before mutation: the entry
+	// lock can be acquired even when ctx.Done() is ready, and the
+	// caller may have been cancelled while waiting for the index
+	// lock. A cancelled removal leaves everything behind.
+	if deleteSessionPreRemoveHook != nil {
+		deleteSessionPreRemoveHook()
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	delete(s.sessions, sessionID)
+	s.mu.Unlock()
 	return nil
 }
 
