@@ -40,12 +40,18 @@ func (h *runHandle) Wait(ctx context.Context) (domain.RunResult, error) {
 }
 
 // Cancel requests cancellation of the Run. It returns true only for
-// the first accepted request: repeats and requests after terminal
-// resolution return false. Acceptance does not guarantee the Run
-// ends as Cancelled: a terminal commit already in progress can win,
-// and the first committed terminal transition is authoritative.
-// Cancel signals the lifetime context; the Run goroutine turns the
-// request into the terminal outcome.
+// the first accepted request: repeats and requests after the terminal
+// snapshot is published return false. Acceptance does not guarantee
+// the Run ends as Cancelled: a terminal commit already in progress
+// can win, and the first committed terminal transition is
+// authoritative. The committed transition settles which outcome wins;
+// request acceptance is decided separately, at publication of the
+// immutable terminal snapshot under the handle lock: a cancellation
+// accepted before publication can still lose to an already committed
+// terminal result, while observing a terminal event guarantees a
+// subsequent Cancel returns false. Cancel signals the lifetime
+// context; the Run goroutine turns the request into the terminal
+// outcome.
 func (h *runHandle) Cancel() bool {
 	h.state.mu.Lock()
 	if h.state.terminal != nil || h.state.cancelAccepted {

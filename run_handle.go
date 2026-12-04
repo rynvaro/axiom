@@ -30,10 +30,19 @@ type RunHandle interface {
 	// Cancel requests cancellation of the Run. It reports whether the
 	// cancellation request was accepted; acceptance does not guarantee
 	// the Run ends as Cancelled, because cancellation races with
-	// completion and the first committed terminal transition wins.
-	// Cancellation is cooperative: the engine waits for the active
-	// invocation to return before releasing the Session reservation.
-	// Cancellation provides no preemption, exactly-once execution, or
-	// rollback of external side effects. Cancel is idempotent.
+	// completion and the first committed terminal transition wins:
+	// that sentence settles which outcome is authoritative. Request
+	// acceptance is decided separately: a request is accepted only
+	// until the engine publishes the immutable terminal snapshot
+	// for the Run; once published, no new cancellation request is
+	// accepted. A consumer that observes a terminal event (or the
+	// normal end of the stream after it) is therefore guaranteed
+	// that a subsequent Cancel returns false, while a cancellation
+	// accepted before publication can still lose to an already
+	// committed terminal result. Cancellation is cooperative: the
+	// engine waits for the active invocation to return before
+	// releasing the Session reservation. Cancellation provides no
+	// preemption, exactly-once execution, or rollback of external
+	// side effects. Cancel is idempotent.
 	Cancel() bool
 }
